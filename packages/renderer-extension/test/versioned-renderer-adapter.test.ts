@@ -32,7 +32,12 @@ function composerWithFiber(fiber: object): Element {
   return composer;
 }
 
-function requestBridge(hostId: string): object {
+function requestBridge(hostId: string): {
+  hostId: string;
+  sendRequest: (...args: unknown[]) => unknown;
+  prewarmThreadStart: (...args: unknown[]) => unknown;
+  enqueueRequest: (...args: unknown[]) => unknown;
+} {
   return {
     hostId,
     sendRequest: function sendRequest() {
