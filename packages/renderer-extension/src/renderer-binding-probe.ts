@@ -157,7 +157,6 @@ export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
         hostId: hostContext.hostId,
         ...(hostContext.cwd !== undefined ? { cwd: hostContext.cwd } : {}),
       });
-      let pending: PendingHostDiscovery;
       const promise = inspectionRequest
         .then((inspection) => {
           if (entries.get(hostContext.hostId) !== pending) return null;
@@ -171,7 +170,7 @@ export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
           }
           return null;
         });
-      pending = { status: "pending", promise };
+      const pending: PendingHostDiscovery = { status: "pending", promise };
       entries.set(hostContext.hostId, pending);
       return promise;
     },
