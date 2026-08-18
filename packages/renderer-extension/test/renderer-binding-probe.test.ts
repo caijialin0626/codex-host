@@ -19,6 +19,7 @@ import {
   rendererUsageRefreshDelay,
   shouldRetryExternalThreadUsage,
   shouldTransferComposerState,
+  isLocalComposerHostContext,
 } from "../src/renderer-binding-probe.js";
 import {
   editorForElement,
@@ -39,6 +40,12 @@ import {
 } from "../src/renderer-usage-control.js";
 
 describe("Renderer Composer DOM behavior", () => {
+  it("fails closed unless the composer has an unambiguous local host context", () => {
+    expect(isLocalComposerHostContext(null)).toBe(false);
+    expect(isLocalComposerHostContext({ hostId: "ssh:linux-dev" })).toBe(false);
+    expect(isLocalComposerHostContext({ hostId: "local" })).toBe(true);
+  });
+
   it("retries external Usage after an early empty inspection", () => {
     expect(shouldRetryExternalThreadUsage("pi", null)).toBe(true);
     expect(shouldRetryExternalThreadUsage("claude-code", null)).toBe(true);

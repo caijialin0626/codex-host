@@ -87,7 +87,7 @@ describe("current Codex Renderer Agent adapter", () => {
     expect(publish).toHaveBeenCalledOnce();
   });
 
-  it("finds the current request manager from the active Composer Fiber", () => {
+  it("rejects a legacy request manager whose effective bridge lacks a host ID", () => {
     const editor = {
       parentElement: null,
       querySelectorAll: () => [],
@@ -108,7 +108,7 @@ describe("current Codex Renderer Agent adapter", () => {
       value: { memoizedState: { memoizedState: manager, next: null }, return: null },
     });
 
-    expect(findActivePrewarmTargets(root)).toEqual([manager]);
+    expect(findActivePrewarmTargets(root)).toEqual([]);
   });
 
   it("finds a current request bridge after codexhost wraps its methods", () => {

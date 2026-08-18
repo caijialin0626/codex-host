@@ -69,7 +69,11 @@ import {
   startCompatibilityUpdate,
   type CompatibilityUpdateOutcome,
 } from "./compatibility-update.js";
-import { composerHostContext } from "./renderer-composer-host.js";
+import { composerHostContext, type ComposerHostContext } from "./renderer-composer-host.js";
+
+export function isLocalComposerHostContext(context: ComposerHostContext | null): boolean {
+  return context?.hostId === "local";
+}
 
 const externalHarnessIds = {
   pi: harnessIdSchema.parse("pi"),
@@ -1440,7 +1444,7 @@ export function installRendererBindingProbe(
       return;
     }
     const hostContext = composerHostContext(composer);
-    if (hostContext !== null && hostContext.hostId !== "local") {
+    if (!isLocalComposerHostContext(hostContext)) {
       return;
     }
     const allButtons = [...composer.querySelectorAll<HTMLButtonElement>("button")];
@@ -1548,12 +1552,11 @@ export function installRendererBindingProbe(
     }
     for (const [composer, mounted] of mountedByComposer) {
       const hostContext = composerHostContext(composer);
-      const hostBecameNonLocal = hostContext !== null && hostContext.hostId !== "local";
       if (
         !composer.isConnected ||
         !composer.matches(CODEX_COMPOSER_SELECTOR) ||
         !mounted.control.root.isConnected ||
-        hostBecameNonLocal
+        !isLocalComposerHostContext(hostContext)
       ) {
         mounted.usageRequestGeneration += 1;
         usageRefreshAttempts.delete(composer);

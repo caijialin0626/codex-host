@@ -6,14 +6,13 @@ import {
 export type { ComposerHostContext };
 
 export function composerHostContext(composer: Element): ComposerHostContext | null {
-  const candidate = composer.matches(
-    'button[aria-haspopup="menu"][data-composer-navigation-target="permissions"]',
-  )
-    ? composer
-    : composer.querySelector<HTMLElement>(
-        'button[aria-haspopup="menu"][data-composer-navigation-target="permissions"]',
-      );
-  if (!candidate || !isNativePermissionModeControlCandidate(candidate)) return null;
+  const selector = 'button[aria-haspopup="menu"][data-composer-navigation-target="permissions"]';
+  const candidates = (
+    composer.matches(selector) ? [composer] : [...composer.querySelectorAll<HTMLElement>(selector)]
+  ).filter((candidate) => isNativePermissionModeControlCandidate(candidate));
+  if (candidates.length !== 1) return null;
+  const candidate = candidates[0];
+  if (!candidate) return null;
 
   const fiberName = Object.getOwnPropertyNames(candidate).find((name) =>
     name.startsWith("__reactFiber$"),
@@ -79,9 +78,8 @@ function isActiveRequestManager(value: unknown): value is PrewarmTarget {
 
 function matchesCurrentPrewarmSignature(target: PrewarmTarget): boolean {
   const bridge = target.requestClient ?? target;
+  if (typeof bridge.hostId !== "string" || bridge.hostId.length === 0) return false;
   const stableApiShape =
-    typeof bridge.hostId === "string" &&
-    bridge.hostId.length > 0 &&
     typeof bridge.sendRequest === "function" &&
     typeof bridge.prewarmThreadStart === "function" &&
     typeof bridge.enqueueRequest === "function";

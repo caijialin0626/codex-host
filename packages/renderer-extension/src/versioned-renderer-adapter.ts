@@ -312,9 +312,8 @@ function isActiveRequestManager(value: unknown): value is PrewarmTarget {
 
 export function matchesCurrentPrewarmSignature(target: PrewarmTarget): boolean {
   const bridge = target.requestClient ?? target;
+  if (typeof bridge.hostId !== "string" || bridge.hostId.length === 0) return false;
   const stableApiShape =
-    typeof bridge.hostId === "string" &&
-    bridge.hostId.length > 0 &&
     typeof bridge.sendRequest === "function" &&
     typeof bridge.prewarmThreadStart === "function" &&
     typeof bridge.enqueueRequest === "function";

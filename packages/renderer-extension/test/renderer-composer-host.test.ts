@@ -112,6 +112,25 @@ describe("ComposerHostContext extraction", () => {
     const composer = permissionButtonWithOwner(null);
     expect(composerHostContext(composer)).toBeNull();
   });
+
+  it("returns null when multiple native permission controls are present", () => {
+    const owner = {
+      memoizedProps: {
+        showPermissionsModeDropdown: true,
+        permissionsHostId: "local",
+        permissionsCwdOverride: null,
+      },
+      return: null,
+    };
+    const first = permissionButtonWithOwner(owner);
+    const second = permissionButtonWithOwner(owner);
+    const composer = {
+      matches: () => false,
+      querySelectorAll: () => [first, second],
+    } as unknown as Element;
+
+    expect(composerHostContext(composer)).toBeNull();
+  });
 });
 
 describe("findActivePrewarmTargets host routing", () => {
