@@ -4,11 +4,15 @@ import {
   harnessPermissionModeCatalogSchema,
   harnessPermissionModeIdSchema,
   harnessThinkingOptionIdSchema,
+  REMOTE_HOST_PROTOCOL_MAJOR,
+  remoteHostInspectionSchema,
+  type RemoteHostInspection,
 } from "@codexhost/shared-contracts";
 import { describe, expect, it, vi } from "vitest";
 
 import {
   applyComposerModelWrite,
+  createRendererHostDiscoveryCache,
   draftPermissionMode,
   draftThinkingOptionForModel,
   isLateConversationTarget,
@@ -518,5 +522,156 @@ describe("Renderer Composer DOM behavior", () => {
     }
 
     expect(write).not.toHaveBeenCalled();
+  });
+});
+
+const readyRemoteHarness = (modelId: string, label: string) => ({
+  status: "ready" as const,
+  catalog: {
+    models: [{ ref: { id: modelId }, label }],
+    defaultModel: { id: modelId },
+    thinkingOptions: [{ id: "off", label: "Off" }],
+    defaultThinkingOptionId: "off",
+  },
+  capabilities: {
+    configuration: {
+      selectModel: true,
+      selectThinkingOption: true,
+      selectPermissionMode: false,
+    },
+    history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: false },
+  },
+});
+
+const unavailableRemoteHarness = {
+  status: "unavailable" as const,
+  error: {
+    code: "HARNESS_UNAVAILABLE",
+    message: "Unavailable on this host",
+    retryable: false,
+  },
+};
+
+describe("Renderer host discovery cache", () => {
+  it("keeps availability and catalogs isolated between native host IDs", async () => {
+    const firstInspection = remoteHostInspectionSchema.parse({
+      protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+      hostId: "ssh:first",
+      harnesses: {
+        pi: readyRemoteHarness("pi-model-v1.first", "First Pi"),
+        "claude-code": unavailableRemoteHarness,
+      },
+    });
+    const secondInspection = remoteHostInspectionSchema.parse({
+      protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+      hostId: "ssh:second",
+      harnesses: {
+        pi: unavailableRemoteHarness,
+        "claude-code": readyRemoteHarness("claude-model-v1.second", "Second Claude"),
+      },
+    });
+    const cache = createRendererHostDiscoveryCache();
+
+    const [first, second] = await Promise.all([
+      cache.discover(
+        { hostId: "ssh:first", cwd: "/srv/first" },
+        { inspectHost: vi.fn(async () => firstInspection) },
+      ),
+      cache.discover(
+        { hostId: "ssh:second", cwd: "/srv/second" },
+        { inspectHost: vi.fn(async () => secondInspection) },
+      ),
+    ]);
+
+    expect(first?.availability).toEqual({ pi: "ready", "claude-code": "unavailable" });
+    expect(first?.catalogs.pi?.models[0]?.label).toBe("First Pi");
+    expect(first?.catalogs["claude-code"]).toBeUndefined();
+    expect(second?.availability).toEqual({ pi: "unavailable", "claude-code": "ready" });
+    expect(second?.catalogs["claude-code"]?.models[0]?.label).toBe("Second Claude");
+    expect(second?.catalogs.pi).toBeUndefined();
+    expect(cache.capability("ssh:first")).toBe(first);
+    expect(cache.capability("ssh:second")).toBe(second);
+  });
+
+  it("coalesces simultaneous inspection for one host and exposes nothing while pending", async () => {
+    let resolveInspection: ((inspection: RemoteHostInspection) => void) | undefined;
+    const inspectionPromise = new Promise<RemoteHostInspection>((resolve) => {
+      resolveInspection = resolve;
+    });
+    const inspectHost = vi.fn(() => inspectionPromise);
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux-dev", cwd: String.raw`/srv/opaque/../project` };
+
+    const first = cache.discover(context, { inspectHost });
+    const second = cache.discover(context, { inspectHost });
+
+    expect(inspectHost).toHaveBeenCalledOnce();
+    expect(inspectHost).toHaveBeenCalledWith({
+      protocolMajor: 1,
+      hostId: "ssh:linux-dev",
+      cwd: String.raw`/srv/opaque/../project`,
+    });
+    expect(cache.status("ssh:linux-dev")).toBe("pending");
+    expect(cache.capability("ssh:linux-dev")).toBeNull();
+
+    resolveInspection?.(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: "ssh:linux-dev",
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.remote", "Remote Pi") },
+      }),
+    );
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toBe(secondResult);
+    expect(cache.status("ssh:linux-dev")).toBe("compatible");
+    expect(cache.capability("ssh:linux-dev")).toBe(firstResult);
+  });
+
+  it("invalidates a failed request so the same host can be inspected again", async () => {
+    const compatible = remoteHostInspectionSchema.parse({
+      protocolMajor: 1,
+      hostId: "ssh:linux-dev",
+      harnesses: { pi: readyRemoteHarness("pi-model-v1.recovered", "Recovered Pi") },
+    });
+    const inspectHost = vi
+      .fn<() => Promise<RemoteHostInspection>>()
+      .mockRejectedValueOnce(new Error("remote disconnected"))
+      .mockResolvedValueOnce(compatible);
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux-dev" };
+
+    await expect(cache.discover(context, { inspectHost })).resolves.toBeNull();
+    expect(cache.status(context.hostId)).toBe("unavailable");
+    expect(cache.capability(context.hostId)).toBeNull();
+
+    await expect(cache.discover(context, { inspectHost })).resolves.toMatchObject({
+      hostContext: context,
+      inspection: compatible,
+    });
+    expect(inspectHost).toHaveBeenCalledTimes(2);
+    expect(cache.status(context.hostId)).toBe("compatible");
+  });
+
+  it("removes a compatible capability when its host binding is invalidated", async () => {
+    const cache = createRendererHostDiscoveryCache();
+    const hostId = "ssh:linux-dev";
+    await cache.discover(
+      { hostId },
+      {
+        inspectHost: vi.fn(async () =>
+          remoteHostInspectionSchema.parse({
+            protocolMajor: 1,
+            hostId,
+            harnesses: { pi: readyRemoteHarness("pi-model-v1.remote", "Remote Pi") },
+          }),
+        ),
+      },
+    );
+    expect(cache.capability(hostId)).not.toBeNull();
+
+    cache.invalidate(hostId);
+
+    expect(cache.status(hostId)).toBeUndefined();
+    expect(cache.capability(hostId)).toBeNull();
   });
 });

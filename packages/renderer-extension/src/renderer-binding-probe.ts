@@ -1,11 +1,13 @@
 import {
   harnessIdSchema,
+  REMOTE_HOST_PROTOCOL_MAJOR,
   type HarnessModelCatalog,
   type HarnessModelRef,
   type HarnessModelSelectionState,
   type HarnessPermissionModeCatalog,
   type HarnessPermissionModeId,
   type HarnessThinkingOptionId,
+  type RemoteHostInspection,
   type AccountCreditsSnapshot,
   type ThreadInspection,
   type ThreadUsageInspection,
@@ -49,7 +51,7 @@ import {
   type LockedComposerSelection,
   type RendererAdapterStatus,
 } from "./versioned-renderer-adapter.js";
-import type { RendererModelClient } from "./renderer-model-client.js";
+import type { RendererHostModelClient, RendererModelClient } from "./renderer-model-client.js";
 import { thinkingOptionsForModel } from "./renderer-model-picker.js";
 import { RENDERER_AGENT_INSTALL_URLS } from "./renderer-agent-picker.js";
 import {
@@ -89,6 +91,102 @@ const externalAgents: readonly ExternalRendererAgent[] = [
   "grok",
 ];
 type HarnessAvailability = Partial<Record<ExternalRendererAgent, RendererAgentAvailability>>;
+
+export type RendererHostDiscoveryStatus = "pending" | "compatible" | "unavailable";
+
+export interface RendererHostCapability {
+  hostContext: ComposerHostContext;
+  inspection: RemoteHostInspection;
+  availability: HarnessAvailability;
+  catalogs: Partial<Record<ExternalRendererAgent, HarnessModelCatalog>>;
+}
+
+type HostInspectionClient = Pick<RendererHostModelClient, "inspectHost">;
+
+interface PendingHostDiscovery {
+  status: "pending";
+  promise: Promise<RendererHostCapability | null>;
+}
+
+interface CompatibleHostDiscovery {
+  status: "compatible";
+  capability: RendererHostCapability;
+}
+
+interface UnavailableHostDiscovery {
+  status: "unavailable";
+}
+
+type HostDiscoveryEntry = PendingHostDiscovery | CompatibleHostDiscovery | UnavailableHostDiscovery;
+
+export interface RendererHostDiscoveryCache {
+  discover(
+    hostContext: ComposerHostContext,
+    client: HostInspectionClient,
+  ): Promise<RendererHostCapability | null>;
+  status(hostId: string): RendererHostDiscoveryStatus | undefined;
+  capability(hostId: string): RendererHostCapability | null;
+  invalidate(hostId: string): void;
+}
+
+function hostCapability(
+  hostContext: ComposerHostContext,
+  inspection: RemoteHostInspection,
+): RendererHostCapability {
+  const availability: HarnessAvailability = {};
+  const catalogs: Partial<Record<ExternalRendererAgent, HarnessModelCatalog>> = {};
+  for (const agent of externalAgents) {
+    const harness = inspection.harnesses[externalHarnessIds[agent]];
+    if (!harness) continue;
+    availability[agent] = harness.status;
+    if (harness.status === "ready") catalogs[agent] = harness.catalog;
+  }
+  return { hostContext, inspection, availability, catalogs };
+}
+
+export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
+  const entries = new Map<string, HostDiscoveryEntry>();
+  return {
+    discover(hostContext, client) {
+      const current = entries.get(hostContext.hostId);
+      if (current?.status === "compatible") return Promise.resolve(current.capability);
+      if (current?.status === "pending") return current.promise;
+
+      const inspectionRequest = client.inspectHost({
+        protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+        hostId: hostContext.hostId,
+        ...(hostContext.cwd !== undefined ? { cwd: hostContext.cwd } : {}),
+      });
+      let pending: PendingHostDiscovery;
+      const promise = inspectionRequest
+        .then((inspection) => {
+          if (entries.get(hostContext.hostId) !== pending) return null;
+          const capability = hostCapability(hostContext, inspection);
+          entries.set(hostContext.hostId, { status: "compatible", capability });
+          return capability;
+        })
+        .catch(() => {
+          if (entries.get(hostContext.hostId) === pending) {
+            entries.set(hostContext.hostId, { status: "unavailable" });
+          }
+          return null;
+        });
+      pending = { status: "pending", promise };
+      entries.set(hostContext.hostId, pending);
+      return promise;
+    },
+    status(hostId) {
+      return entries.get(hostId)?.status;
+    },
+    capability(hostId) {
+      const entry = entries.get(hostId);
+      return entry?.status === "compatible" ? entry.capability : null;
+    },
+    invalidate(hostId) {
+      entries.delete(hostId);
+    },
+  };
+}
 
 const rendererUsageRefreshDelays = [250, 500, 1000, 2000, 4000, 8000] as const;
 

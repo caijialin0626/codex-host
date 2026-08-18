@@ -15,6 +15,9 @@ import {
   threadOwnershipListResultSchema,
   threadUsageInspectionParamsSchema,
   threadUsageInspectionSchema,
+  REMOTE_HOST_INSPECT_METHOD,
+  remoteHostInspectionSchema,
+  remoteHostInspectParamsSchema,
   updateCheckResultSchema,
   updateEmptyParamsSchema,
   updateStartResultSchema,
@@ -25,6 +28,8 @@ import {
   type HarnessInspection,
   type HarnessInspectParams,
   type HarnessModelSelectionState,
+  type RemoteHostInspection,
+  type RemoteHostInspectParams,
   type ThreadInspection,
   type ThreadInspectionParams,
   type ThreadModelSelectParams,
@@ -71,8 +76,15 @@ interface RequestManagerCandidate {
     method: string | readonly string[],
     callback: (notification: unknown) => void,
   ) => () => void;
-  sendRequest?: (method: string, params: unknown, options?: unknown) => Promise<unknown> | unknown;
+  hostId?: unknown;
+  requestClient?: { hostId?: unknown };
+  sendRequest?:
+    ((method: string, params: unknown, options?: unknown) => Promise<unknown> | unknown) | null;
 }
+
+type RequestManager = RequestManagerCandidate & {
+  sendRequest: NonNullable<RequestManagerCandidate["sendRequest"]>;
+};
 
 export interface RendererModelClient {
   forkThread(input: ExternalThreadForkParams): Promise<ExternalThreadForkResult>;
@@ -89,6 +101,10 @@ export interface RendererModelClient {
   checkUpdate(): Promise<UpdateCheckResult>;
   startUpdate(): Promise<UpdateStartResult>;
   readUpdateStatus(): Promise<UpdateStatusResult>;
+}
+
+export interface RendererHostModelClient extends RendererModelClient {
+  inspectHost(input: RemoteHostInspectParams): Promise<RemoteHostInspection>;
 }
 
 export function createThreadUsageSubscriptionRelay(): {
@@ -129,12 +145,11 @@ export function createThreadUsageSubscriptionRelay(): {
 
 export function createRendererModelClient(
   candidates: readonly RequestManagerCandidate[],
-): RendererModelClient | null {
+  expectedHostId = "local",
+): RendererHostModelClient | null {
   const managers = candidates.filter(
-    (
-      candidate,
-    ): candidate is RequestManagerCandidate &
-      Required<Pick<RequestManagerCandidate, "sendRequest">> =>
+    (candidate): candidate is RequestManager =>
+      (candidate.requestClient ?? candidate).hostId === expectedHostId &&
       typeof candidate.sendRequest === "function",
   );
   const manager = managers[0];
@@ -181,6 +196,18 @@ export function createRendererModelClient(
       return externalThreadForkResultSchema.parse(result);
     },
     inspectHarness,
+    async inspectHost(input: RemoteHostInspectParams): Promise<RemoteHostInspection> {
+      const params = remoteHostInspectParamsSchema.parse(input);
+      if (params.hostId !== expectedHostId) {
+        throw new Error("Host inspection request does not match the bound native host");
+      }
+      const value = await manager.sendRequest(REMOTE_HOST_INSPECT_METHOD, params);
+      const result = remoteHostInspectionSchema.parse(value);
+      if (result.hostId !== params.hostId) {
+        throw new Error("Host inspection response does not match the requested native host");
+      }
+      return result;
+    },
     async inspectThread(input: ThreadInspectionParams): Promise<ThreadInspection> {
       const params = threadInspectionParamsSchema.parse(input);
       const result = await manager.sendRequest(THREAD_INSPECT_METHOD, params);

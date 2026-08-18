@@ -5,6 +5,8 @@ import {
   harnessThinkingOptionIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
+  REMOTE_HOST_INSPECT_METHOD,
+  REMOTE_HOST_PROTOCOL_MAJOR,
   type ThreadUsageInspection,
 } from "@codexhost/shared-contracts";
 import { describe, expect, it, vi } from "vitest";
@@ -131,12 +133,16 @@ describe("Renderer fixed Model request client", () => {
         },
       })
       .mockResolvedValueOnce({ status: null });
-    const client = createRendererModelClient([{ addNotificationCallback, sendRequest }]);
+    const client = createRendererModelClient(
+      [{ hostId: "local", addNotificationCallback, sendRequest }],
+      "local",
+    );
     if (!client) throw new Error("Synthetic Model client was not created");
     expect(Object.keys(client).sort()).toEqual([
       "checkUpdate",
       "forkThread",
       "inspectHarness",
+      "inspectHost",
       "inspectThread",
       "inspectThreadUsage",
       "listThreadOwnership",
@@ -291,11 +297,17 @@ describe("Renderer fixed Model request client", () => {
   });
 
   it("fails closed when request manager ownership is absent or ambiguous", () => {
-    expect(createRendererModelClient([])).toBeNull();
+    expect(createRendererModelClient([], "local")).toBeNull();
     expect(
-      createRendererModelClient([{ sendRequest: vi.fn() }, { sendRequest: vi.fn() }]),
+      createRendererModelClient(
+        [
+          { hostId: "local", sendRequest: vi.fn() },
+          { hostId: "local", sendRequest: vi.fn() },
+        ],
+        "local",
+      ),
     ).toBeNull();
-    expect(createRendererModelClient([{}])).toBeNull();
+    expect(createRendererModelClient([{ hostId: "local" }], "local")).toBeNull();
   });
 
   it("rejects a Thread inspection that leaks Native identity", async () => {
@@ -306,7 +318,7 @@ describe("Renderer fixed Model request client", () => {
       locked: true,
       nativeSessionRef: { nativeSessionId: "private" },
     }));
-    const client = createRendererModelClient([{ sendRequest }]);
+    const client = createRendererModelClient([{ hostId: "local", sendRequest }], "local");
     if (!client) throw new Error("Synthetic Model client was not created");
 
     await expect(
@@ -321,7 +333,7 @@ describe("Renderer fixed Model request client", () => {
         { threadId: "thread-1", owner: "external", harnessId: "pi" },
       ],
     }));
-    const client = createRendererModelClient([{ sendRequest }]);
+    const client = createRendererModelClient([{ hostId: "local", sendRequest }], "local");
     if (!client) throw new Error("Synthetic Model client was not created");
 
     await expect(
@@ -344,7 +356,7 @@ describe("Renderer fixed Model request client", () => {
       error: null,
       artifactUrl: "https://example.com/update.exe",
     }));
-    const client = createRendererModelClient([{ sendRequest }]);
+    const client = createRendererModelClient([{ hostId: "local", sendRequest }], "local");
     if (!client) throw new Error("Synthetic update client was not created");
 
     await expect(client.checkUpdate()).rejects.toThrow();
@@ -364,9 +376,146 @@ describe("Renderer fixed Model request client", () => {
         ],
       },
     }));
-    const client = createRendererModelClient([{ sendRequest }]);
+    const client = createRendererModelClient([{ hostId: "local", sendRequest }], "local");
     if (!client) throw new Error("Synthetic Model client was not created");
 
     await expect(client.inspectHarness({ harnessId: piHarnessId })).rejects.toThrow();
+  });
+
+  it("binds every request to the one manager with the expected effective host ID", async () => {
+    const localRequest = vi.fn(async () => inspection);
+    const remoteRequest = vi.fn(async () => inspection);
+    const client = createRendererModelClient(
+      [
+        { hostId: "local", sendRequest: localRequest },
+        {
+          hostId: "manager-wrapper",
+          requestClient: { hostId: "ssh:linux-dev" },
+          sendRequest: remoteRequest,
+        },
+      ],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+
+    await expect(client.inspectHarness({ harnessId: piHarnessId })).resolves.toEqual(inspection);
+
+    expect(remoteRequest).toHaveBeenCalledWith(HARNESS_INSPECT_METHOD, { harnessId: "pi" });
+    expect(localRequest).not.toHaveBeenCalled();
+  });
+
+  it("rejects missing, duplicate, non-callable, and wrong-host managers", () => {
+    expect(
+      createRendererModelClient([{ hostId: "local", sendRequest: vi.fn() }], "ssh:linux-dev"),
+    ).toBeNull();
+    expect(
+      createRendererModelClient(
+        [
+          { hostId: "ssh:linux-dev", sendRequest: vi.fn() },
+          { hostId: "ssh:linux-dev", sendRequest: vi.fn() },
+          { hostId: "local", sendRequest: vi.fn() },
+        ],
+        "ssh:linux-dev",
+      ),
+    ).toBeNull();
+    expect(
+      createRendererModelClient(
+        [{ requestClient: { hostId: "ssh:linux-dev" }, sendRequest: null }],
+        "ssh:linux-dev",
+      ),
+    ).toBeNull();
+  });
+
+  it("inspects the exact host with protocol 1 and an opaque cwd", async () => {
+    const remoteInspection = {
+      protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+      hostId: "ssh:linux-dev",
+      harnesses: { pi: inspection },
+    };
+    const sendRequest = vi.fn(async () => remoteInspection);
+    const client = createRendererModelClient(
+      [{ hostId: "ssh:linux-dev", sendRequest }],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+    const cwd = String.raw`/srv/opaque/../project`;
+
+    await expect(
+      client.inspectHost({
+        protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+        hostId: "ssh:linux-dev",
+        cwd,
+      }),
+    ).resolves.toEqual(remoteInspection);
+
+    expect(sendRequest).toHaveBeenCalledWith(REMOTE_HOST_INSPECT_METHOD, {
+      protocolMajor: 1,
+      hostId: "ssh:linux-dev",
+      cwd,
+    });
+  });
+
+  it("rejects host-mismatched, malformed, and incompatible inspection responses", async () => {
+    const responses = [
+      { protocolMajor: 1, hostId: "local", harnesses: { pi: inspection } },
+      { protocolMajor: 1, hostId: "ssh:linux-dev", harnesses: { pi: { status: "ready" } } },
+      { protocolMajor: 2, hostId: "ssh:linux-dev", harnesses: { pi: inspection } },
+    ];
+    const sendRequest = vi.fn(async () => responses.shift());
+    const client = createRendererModelClient(
+      [{ hostId: "ssh:linux-dev", sendRequest }],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+    const params = {
+      protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+      hostId: "ssh:linux-dev",
+    } as const;
+
+    await expect(client.inspectHost(params)).rejects.toThrow("does not match");
+    await expect(client.inspectHost(params)).rejects.toThrow();
+    await expect(client.inspectHost(params)).rejects.toThrow();
+  });
+
+  it("refuses to inspect another host through the bound manager", async () => {
+    const sendRequest = vi.fn(async () => ({
+      protocolMajor: 1,
+      hostId: "ssh:other",
+      harnesses: { pi: inspection },
+    }));
+    const client = createRendererModelClient(
+      [{ hostId: "ssh:linux-dev", sendRequest }],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+
+    await expect(client.inspectHost({ protocolMajor: 1, hostId: "ssh:other" })).rejects.toThrow(
+      "does not match",
+    );
+    expect(sendRequest).not.toHaveBeenCalled();
+  });
+
+  it("does not retry a failed host request through another manager", async () => {
+    const localRequest = vi.fn(async () => ({
+      protocolMajor: 1,
+      hostId: "local",
+      harnesses: { pi: inspection },
+    }));
+    const failure = new Error("remote disconnected");
+    const remoteRequest = vi.fn(async () => Promise.reject(failure));
+    const client = createRendererModelClient(
+      [
+        { hostId: "local", sendRequest: localRequest },
+        { hostId: "ssh:linux-dev", sendRequest: remoteRequest },
+      ],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+
+    await expect(client.inspectHost({ protocolMajor: 1, hostId: "ssh:linux-dev" })).rejects.toBe(
+      failure,
+    );
+    expect(remoteRequest).toHaveBeenCalledOnce();
+    expect(localRequest).not.toHaveBeenCalled();
   });
 });
