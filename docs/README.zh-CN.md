@@ -74,6 +74,8 @@ codexhost
 
 npm 支持 macOS、Windows 和 [x64 Linux](linux.zh-CN.md)。
 
+使用 Codex Desktop 原生远程项目？请参阅[原生远程项目](remote-projects.zh-CN.md)。
+
 **方式二：下载安装包**
 
 从 [GitHub Releases](https://github.com/BytePioneer-AI/codex-host/releases) 下载最新版安装包，并选择与你的操作系统和 CPU 架构对应的文件。目前安装包支持 macOS 和 Windows。

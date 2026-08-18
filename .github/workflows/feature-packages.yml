@@ -1,0 +1,102 @@
+name: Feature packages
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - feat/remote-codexhost-harnesses
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: Package ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: macos-arm64
+            runner: macos-14
+            rustTarget: aarch64-apple-darwin
+          - target: linux-x64
+            runner: ubuntu-latest
+            rustTarget: x86_64-unknown-linux-gnu
+    env:
+      TEST_VERSION: 0.0.0-remote.${{ github.run_number }}.${{ github.run_attempt }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+          cache: npm
+
+      - name: Setup npm
+        run: npm install --global npm@11.8.0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.1
+          targets: ${{ matrix.rustTarget }}
+
+      - name: Install create-dmg
+        if: matrix.target == 'macos-arm64'
+        run: brew install create-dmg
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Check
+        run: npm run check
+
+      - name: Prepare non-publishing version
+        run: npm run release:prepare -- "$TEST_VERSION"
+
+      - name: Build macOS installer
+        if: matrix.target == 'macos-arm64'
+        run: npm run release:package -- --target ${{ matrix.target }}
+
+      - name: Build macOS npm package from installer outputs
+        if: matrix.target == 'macos-arm64'
+        run: >
+          npm run release:npm --
+          --target ${{ matrix.target }}
+          --version "$TEST_VERSION"
+          --pack
+          --skip-build
+
+      - name: Build and smoke-test Linux npm package
+        if: matrix.target == 'linux-x64'
+        run: >
+          node scripts/release/smoke-npm-package.mjs
+          --target ${{ matrix.target }}
+          --version "$TEST_VERSION"
+
+      - name: Build macOS npm meta package
+        if: matrix.target == 'macos-arm64'
+        run: npm run release:npm:meta -- --version "$TEST_VERSION" --pack
+
+      - name: Upload npm packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: codexhost-feature-${{ matrix.target }}-npm-${{ env.TEST_VERSION }}
+          path: |
+            build/npm/${{ env.TEST_VERSION }}/${{ matrix.target }}/codexhost-cli-${{ env.TEST_VERSION }}-${{ matrix.target }}.tgz
+            build/npm/${{ env.TEST_VERSION }}/meta/codexhost-cli-${{ env.TEST_VERSION }}.tgz
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload macOS installer
+        if: matrix.target == 'macos-arm64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: codexhost-feature-macos-arm64-installer-${{ env.TEST_VERSION }}
+          path: build/release/${{ env.TEST_VERSION }}/macos-arm64/codexhost-${{ env.TEST_VERSION }}-macos-arm64.dmg
+          if-no-files-found: error
+          retention-days: 7

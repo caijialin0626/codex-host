@@ -74,6 +74,8 @@ codexhost
 
 npm supports macOS, Windows, and [x64 Linux](docs/linux.md).
 
+Using Codex Desktop's native remote projects? See [Native remote projects](docs/remote-projects.md).
+
 **Option 2: Download an installer**
 
 Download the latest installer from [GitHub Releases](https://github.com/BytePioneer-AI/codex-host/releases), then choose the file matching your operating system and CPU architecture. Installers currently support macOS and Windows.
