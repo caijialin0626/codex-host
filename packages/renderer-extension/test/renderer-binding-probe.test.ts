@@ -50,18 +50,42 @@ describe("Renderer Composer DOM behavior", () => {
   it("selects a sidebar ownership client only from one exact host binding", () => {
     const local = {} as RendererModelClient;
     const remote = {} as RendererModelClient;
-    const duplicate = {} as RendererModelClient;
     const bindings = [
-      { hostId: "local", client: local },
-      { hostId: "ssh:linux", client: remote },
+      { hostId: "local", client: local, bridgeIdentity: {} },
+      { hostId: "ssh:linux", client: remote, bridgeIdentity: {} },
     ];
 
     expect(rendererClientForSidebarHost(bindings, "local")).toBe(local);
     expect(rendererClientForSidebarHost(bindings, "ssh:linux")).toBe(remote);
     expect(rendererClientForSidebarHost(bindings, "ssh:missing")).toBeNull();
+  });
+
+  it("deduplicates sidebar client wrappers backed by one exact native bridge", () => {
+    const firstWrapper = {} as RendererModelClient;
+    const secondWrapper = {} as RendererModelClient;
+    const bridgeIdentity = {};
+
     expect(
       rendererClientForSidebarHost(
-        [...bindings, { hostId: "ssh:linux", client: duplicate }],
+        [
+          { hostId: "ssh:linux", client: firstWrapper, bridgeIdentity },
+          { hostId: "ssh:linux", client: secondWrapper, bridgeIdentity },
+        ],
+        "ssh:linux",
+      ),
+    ).toBe(firstWrapper);
+  });
+
+  it("declines sidebar ownership when one host has distinct native bridges", () => {
+    const firstWrapper = {} as RendererModelClient;
+    const secondWrapper = {} as RendererModelClient;
+
+    expect(
+      rendererClientForSidebarHost(
+        [
+          { hostId: "ssh:linux", client: firstWrapper, bridgeIdentity: {} },
+          { hostId: "ssh:linux", client: secondWrapper, bridgeIdentity: {} },
+        ],
         "ssh:linux",
       ),
     ).toBeNull();
@@ -874,6 +898,127 @@ describe("Renderer host discovery cache", () => {
         readyHarnessIds: ["claude-code"],
       }),
     );
+    lifecycle.dispose();
+  });
+
+  it("coalesces a successful refresh shared by two mounted composers on one bridge", async () => {
+    const firstComposer = {} as Element;
+    const secondComposer = {} as Element;
+    const identity = {};
+    const initial = Promise.withResolvers<RemoteHostInspection>();
+    const refreshed = Promise.withResolvers<RemoteHostInspection>();
+    const inspectHost = vi
+      .fn<() => Promise<RemoteHostInspection>>()
+      .mockReturnValueOnce(initial.promise)
+      .mockImplementation(() => refreshed.promise);
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux", cwd: "/srv/shared" };
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    let now = 0;
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: () => ({
+        identity,
+        inspect: async (refresh = false) =>
+          (await cache.discover(context, { inspectHost }, identity, refresh))?.inspection ?? null,
+      }),
+      mount,
+      unmount,
+      invalidate: ({ hostId }, currentIdentity) => cache.invalidate(hostId, currentIdentity),
+      refreshIntervalMs: 1_000,
+      now: () => now,
+    });
+
+    lifecycle.reconcile(firstComposer);
+    lifecycle.reconcile(secondComposer);
+    expect(inspectHost).toHaveBeenCalledOnce();
+    initial.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.initial", "Initial") },
+      }),
+    );
+    await initial.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mount).toHaveBeenCalledTimes(2);
+
+    now = 1_000;
+    lifecycle.reconcile(firstComposer);
+    lifecycle.reconcile(secondComposer);
+    expect(inspectHost).toHaveBeenCalledTimes(2);
+    refreshed.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.refreshed", "Refreshed") },
+      }),
+    );
+    await refreshed.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(unmount).not.toHaveBeenCalled();
+    expect(mount).toHaveBeenCalledTimes(2);
+    lifecycle.dispose();
+  });
+
+  it("coalesces a failed shared refresh and restores stock for both composers", async () => {
+    const firstComposer = {} as Element;
+    const secondComposer = {} as Element;
+    const identity = {};
+    const initial = Promise.withResolvers<RemoteHostInspection>();
+    const refreshed = Promise.withResolvers<RemoteHostInspection>();
+    const inspectHost = vi
+      .fn<() => Promise<RemoteHostInspection>>()
+      .mockReturnValueOnce(initial.promise)
+      .mockImplementation(() => refreshed.promise);
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux", cwd: "/srv/shared" };
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    let now = 0;
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: () => ({
+        identity,
+        inspect: async (refresh = false) =>
+          (await cache.discover(context, { inspectHost }, identity, refresh))?.inspection ?? null,
+      }),
+      mount,
+      unmount,
+      invalidate: ({ hostId }, currentIdentity) => cache.invalidate(hostId, currentIdentity),
+      refreshIntervalMs: 1_000,
+      now: () => now,
+    });
+
+    lifecycle.reconcile(firstComposer);
+    lifecycle.reconcile(secondComposer);
+    expect(inspectHost).toHaveBeenCalledOnce();
+    initial.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.initial", "Initial") },
+      }),
+    );
+    await initial.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(mount).toHaveBeenCalledTimes(2);
+
+    now = 1_000;
+    lifecycle.reconcile(firstComposer);
+    lifecycle.reconcile(secondComposer);
+    expect(inspectHost).toHaveBeenCalledTimes(2);
+    refreshed.reject(new Error("shared bridge disconnected"));
+    await expect(refreshed.promise).rejects.toThrow("shared bridge disconnected");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(unmount).toHaveBeenCalledTimes(2);
+    expect(unmount).toHaveBeenCalledWith(firstComposer);
+    expect(unmount).toHaveBeenCalledWith(secondComposer);
     lifecycle.dispose();
   });
 });

@@ -174,9 +174,11 @@ export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
   return {
     discover(hostContext, client, identity = client.inspectHost, refresh = false) {
       const current = entries.get(identity);
-      if (!refresh && current && matchesContext(current, hostContext)) {
-        if (current.status === "compatible") return Promise.resolve(current.capability);
+      if (current && matchesContext(current, hostContext)) {
         if (current.status === "pending") return current.promise;
+        if (!refresh && current.status === "compatible") {
+          return Promise.resolve(current.capability);
+        }
       } else if (current) {
         entries.delete(identity);
       }
@@ -426,15 +428,25 @@ interface PendingComposerReplacement {
 }
 
 export function rendererClientForSidebarHost(
-  bindings: readonly { hostId: string; client: RendererModelClient | null }[],
+  bindings: readonly {
+    hostId: string;
+    client: RendererModelClient | null;
+    bridgeIdentity: object | null;
+  }[],
   hostId: string,
 ): RendererModelClient | null {
-  const clients = new Set(
-    bindings
-      .filter((binding) => binding.hostId === hostId && binding.client !== null)
-      .map((binding) => binding.client as RendererModelClient),
-  );
-  return clients.size === 1 ? (clients.values().next().value ?? null) : null;
+  const clientsByBridge = new Map<object, RendererModelClient>();
+  for (const binding of bindings) {
+    if (
+      binding.hostId === hostId &&
+      binding.client !== null &&
+      binding.bridgeIdentity !== null &&
+      !clientsByBridge.has(binding.bridgeIdentity)
+    ) {
+      clientsByBridge.set(binding.bridgeIdentity, binding.client);
+    }
+  }
+  return clientsByBridge.size === 1 ? (clientsByBridge.values().next().value ?? null) : null;
 }
 
 type SubmissionTrigger = "click" | "enter" | "submit";
@@ -570,10 +582,11 @@ export function installRendererBindingProbe(
     getClient: (hostId) =>
       rendererClientForSidebarHost(
         [
-          { hostId: "local", client: modelControl },
+          { hostId: "local", client: modelControl, bridgeIdentity: modelControl },
           ...[...mountedByComposer.values()].map((mounted) => ({
             hostId: mounted.hostContext.hostId,
             client: mounted.modelControl,
+            bridgeIdentity: mounted.bindingIdentity,
           })),
         ],
         hostId,
