@@ -46,9 +46,10 @@ function clientWith(inspection: ThreadInspection): RendererModelClient {
   };
 }
 
-function target(isProjectlessConversation = true): RendererForkTarget {
+function target(isProjectlessConversation = true, hostId = "local"): RendererForkTarget {
   return {
     control: {},
+    hostId,
     isProjectlessConversation,
     threadId: hostThreadIdSchema.parse("source-thread"),
     turnId: hostTurnIdSchema.parse("source-turn"),
@@ -68,6 +69,7 @@ function forkButton(
     forkSignature?: boolean;
     isProjectlessConversation?: boolean;
     projectlessSignature?: boolean;
+    hostId?: string;
   } = {},
 ): HTMLButtonElement {
   const domThreadId = input.domThreadId ?? "source-thread";
@@ -95,7 +97,7 @@ function forkButton(
       memoizedProps: {
         conversationId: fiberThreadId,
         turnId: fiberTurnId,
-        hostId: "local",
+        hostId: input.hostId ?? "local",
         onFork: vi.fn(),
         ...(input.projectlessSignature === false
           ? {}
@@ -111,6 +113,7 @@ function forkButton(
 describe("Renderer external Thread Fork control", () => {
   it("resolves a Fork button only when DOM and Fiber identities agree", () => {
     expect(rendererForkTargetFromButton(forkButton())).toMatchObject({
+      hostId: "local",
       isProjectlessConversation: false,
       threadId: "source-thread",
       turnId: "source-turn",
@@ -121,6 +124,14 @@ describe("Renderer external Thread Fork control", () => {
     expect(rendererForkTargetFromButton(forkButton({ fiberTurnId: "different-turn" }))).toBeNull();
     expect(rendererForkTargetFromButton(forkButton({ forkSignature: false }))).toBeNull();
     expect(rendererForkTargetFromButton(forkButton({ projectlessSignature: false }))).toBeNull();
+  });
+
+  it("preserves an exact remote host ID from the reviewed Fork Fiber", () => {
+    expect(rendererForkTargetFromButton(forkButton({ hostId: "ssh:linux-dev" }))).toMatchObject({
+      hostId: "ssh:linux-dev",
+      threadId: "source-thread",
+      turnId: "source-turn",
+    });
   });
 
   it("intercepts a projectless external Fork and opens the derived Thread", async () => {
@@ -141,7 +152,7 @@ describe("Renderer external Thread Fork control", () => {
       threadId: "source-thread",
       lastTurnId: "source-turn",
     });
-    expect(dom.openThread).toHaveBeenCalledWith("derived-thread");
+    expect(dom.openThread).toHaveBeenCalledWith("derived-thread", "local");
     expect(dom.replay).not.toHaveBeenCalled();
     control.dispose();
   });
@@ -185,7 +196,7 @@ describe("Renderer external Thread Fork control", () => {
       threadId: "source-thread",
       lastTurnId: "source-turn",
     });
-    expect(dom.openThread).toHaveBeenCalledWith("derived-thread");
+    expect(dom.openThread).toHaveBeenCalledWith("derived-thread", "local");
     expect(dom.replay).not.toHaveBeenCalled();
     control.dispose();
   });
@@ -211,5 +222,66 @@ describe("Renderer external Thread Fork control", () => {
     expect(dom.emit(target())).toBe(false);
     control.dispose();
     expect(dom.listener).toBeNull();
+  });
+
+  it("routes a remote Fork only through the client bound to its exact host", async () => {
+    const dom = new FakeForkDom();
+    const local = clientWith({ owner: "codex", locked: true });
+    const remote = clientWith({
+      owner: "external",
+      harnessId: "pi",
+      transportModelId: "codexhost/pi-native",
+      history: { fork: true, forkAcrossCwd: true, rollbackLastTurn: false },
+      locked: true,
+    });
+    const getClient = vi.fn((hostId: string) =>
+      hostId === "ssh:linux-dev" ? remote : hostId === "local" ? local : null,
+    );
+    const control = installRendererForkControl({ getClient, dom });
+
+    expect(dom.emit(target(true, "ssh:linux-dev"))).toBe(true);
+    await settle();
+
+    expect(getClient).toHaveBeenCalledWith("ssh:linux-dev");
+    expect(remote.inspectThread).toHaveBeenCalledWith({ threadId: "source-thread" });
+    expect(remote.forkThread).toHaveBeenCalledWith({
+      threadId: "source-thread",
+      lastTurnId: "source-turn",
+    });
+    expect(dom.openThread).toHaveBeenCalledWith("derived-thread", "ssh:linux-dev");
+    expect(local.inspectThread).not.toHaveBeenCalled();
+    expect(local.forkThread).not.toHaveBeenCalled();
+    control.dispose();
+  });
+
+  it("declines a Fork when exact-host bridge selection is absent or ambiguous", () => {
+    const dom = new FakeForkDom();
+    const getClient = vi.fn(() => null);
+    const control = installRendererForkControl({ getClient, dom });
+
+    expect(dom.emit(target(true, "ssh:missing"))).toBe(false);
+    expect(getClient).toHaveBeenCalledWith("ssh:missing");
+    expect(dom.replay).not.toHaveBeenCalled();
+    control.dispose();
+  });
+
+  it("keeps simultaneous Fork generations isolated by host ID", () => {
+    const dom = new FakeForkDom();
+    const pendingInspection = new Promise<ThreadInspection>(() => undefined);
+    const first = clientWith({ owner: "codex", locked: true });
+    const second = clientWith({ owner: "codex", locked: true });
+    vi.mocked(first.inspectThread).mockReturnValue(pendingInspection);
+    vi.mocked(second.inspectThread).mockReturnValue(pendingInspection);
+    const control = installRendererForkControl({
+      getClient: (hostId) => (hostId === "ssh:first" ? first : second),
+      dom,
+    });
+
+    expect(dom.emit(target(true, "ssh:first"))).toBe(true);
+    expect(dom.emit(target(true, "ssh:second"))).toBe(true);
+
+    expect(first.inspectThread).toHaveBeenCalledOnce();
+    expect(second.inspectThread).toHaveBeenCalledOnce();
+    control.dispose();
   });
 });

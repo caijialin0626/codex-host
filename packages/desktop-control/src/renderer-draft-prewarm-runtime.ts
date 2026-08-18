@@ -85,6 +85,7 @@ export function installDraftPrewarmPolicyBridge(
 
   const policy = Object.freeze({
     state: "ready" as const,
+    hostId,
     select(model: string | null): boolean {
       if (model !== null && (typeof model !== "string" || !model.startsWith("codexhost/"))) {
         throw new Error("Draft route Model must be a codexhost transport carrier");
@@ -168,7 +169,12 @@ export async function installDraftPrewarmPolicyInRenderer(
     const prewarmedThreadManager = managerProperties.result?.find(
       (property) => property.name === "prewarmedThreadManager",
     )?.value;
-    if (candidateCount !== 1 || hostId !== "local" || typeof manager?.objectId !== "string") {
+    if (
+      candidateCount !== 1 ||
+      typeof hostId !== "string" ||
+      hostId.length === 0 ||
+      typeof manager?.objectId !== "string"
+    ) {
       throw new Error("Renderer request manager is ambiguous");
     }
 

@@ -118,6 +118,8 @@ describe("Renderer draft prewarm policy", () => {
     const expression = evaluate.mock.calls[0]?.[0] ?? "";
     expect(expression).toContain("webContents.fromId(17)");
     expect(expression).toContain("typeof value.requestClient.enqueueRequest === 'function'");
+    expect(expression).toContain("typeof props.permissionsHostId === 'string'");
+    expect(expression).toContain("matchingManagers.length === 1");
     expect(expression).not.toContain(
       "Function.prototype.toString.call(value.sendRequest).includes(\n          'send-cli-request-for-host',\n        )",
     );
@@ -167,9 +169,28 @@ describe("Renderer draft prewarm policy", () => {
     );
   });
 
+  it("installs on an unambiguous remote bridge and preserves its exact host ID", async () => {
+    const fixture = rendererFixture({ hostId: "ssh:linux-dev" });
+
+    await expect(
+      installDraftPrewarmPolicyInRenderer(
+        fixture.contents,
+        "synthetic-manager-expression",
+        "function syntheticPolicy() {}",
+      ),
+    ).resolves.toEqual({ state: "ready", reason: "owned-request-bridge" });
+
+    expect(fixture.sendCommand).toHaveBeenCalledWith(
+      "Runtime.callFunctionOn",
+      expect.objectContaining({
+        objectId: "host-bridge-0",
+        arguments: [{ value: "ssh:linux-dev" }, { objectId: "prewarm-manager" }],
+      }),
+    );
+  });
+
   it.each([
     [{ candidateCount: 2 }, "request manager is ambiguous"],
-    [{ hostId: "remote" }, "request manager is ambiguous"],
     [{ hostBridgeCandidates: 0 }, "Host request bridge is ambiguous"],
     [{ hostBridgeCandidates: 2 }, "Host request bridge is ambiguous"],
   ] as const)("fails closed for an unsupported request bridge", async (options, error) => {
@@ -285,6 +306,25 @@ describe("Renderer draft prewarm policy", () => {
     expect(prewarmThreadStart).toHaveBeenNthCalledWith(2, {
       ephemeral: true,
       model: "gpt-5",
+    });
+  });
+
+  it("keeps opaque remote cwd and unselected model parameters unchanged", async () => {
+    const sendRequest = vi.fn(async (_method: string, parameters: unknown) => parameters);
+    const prewarmThreadStart = vi.fn(async (parameters: unknown) => parameters);
+    const bridge = { sendRequest, prewarmThreadStart };
+    const target: DraftPrewarmPolicyTarget = {};
+    installDraftPrewarmPolicyBridge(bridge, "ssh:linux-dev", target);
+    const opaque = { cwd: String.raw`/srv/opaque/../project`, model: "remote-native-model" };
+
+    await bridge.sendRequest("thread/start", opaque);
+    await bridge.prewarmThreadStart?.(opaque);
+
+    expect(sendRequest).toHaveBeenCalledWith("thread/start", opaque);
+    expect(prewarmThreadStart).toHaveBeenCalledWith(opaque);
+    expect(target.__codexhostDraftPrewarmPolicyV1).toMatchObject({
+      state: "ready",
+      hostId: "ssh:linux-dev",
     });
   });
 

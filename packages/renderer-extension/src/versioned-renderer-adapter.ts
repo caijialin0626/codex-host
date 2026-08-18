@@ -20,6 +20,7 @@ import {
 
 import type { RendererAgent } from "./agent-selection-state.js";
 import { installRendererForkControl } from "./renderer-fork-control.js";
+import { composerHostContext } from "./renderer-composer-host.js";
 import {
   createRendererModelClient,
   createThreadUsageSubscriptionRelay,
@@ -101,6 +102,7 @@ export interface ModelPowerSelection {
 
 export interface RendererDraftPrewarmPolicy {
   state: "ready";
+  hostId?: string;
   select(model: string | null): boolean;
   clear(): Promise<void>;
 }
@@ -502,6 +504,15 @@ export function isDraftPrewarmPolicyReady(value: unknown): value is RendererDraf
   );
 }
 
+export function draftPrewarmPolicyMatchesHost(
+  policy: RendererDraftPrewarmPolicy,
+  context: { hostId: string },
+): boolean {
+  return (
+    policy.hostId === context.hostId || (context.hostId === "local" && policy.hostId === undefined)
+  );
+}
+
 export async function waitForRendererDraftPrewarmPolicy(
   target: RendererDraftPrewarmPolicyTarget,
 ): Promise<RendererDraftPrewarmPolicy> {
@@ -607,7 +618,8 @@ export function installCurrentRendererAdapter(): {
     return unsupportedResult();
   }
   const forkControl = installRendererForkControl({
-    getClient: () => modelControl,
+    getClient: (hostId) =>
+      createRendererModelClient(findActivePrewarmTargets(document, hostId), hostId),
     reportError: (error) => {
       console.error(
         "codexhost external Thread Fork failed",
@@ -639,8 +651,11 @@ export function installCurrentRendererAdapter(): {
     model?: HarnessModelRef,
     thinkingOptionId?: HarnessThinkingOptionId,
     permissionModeId?: HarnessPermissionModeId,
+    composer?: Element,
   ): boolean => {
     if (disposed || routingPolicy === null) return false;
+    const context = composer ? composerHostContext(composer) : { hostId: "local" };
+    if (!context || !draftPrewarmPolicyMatchesHost(routingPolicy, context)) return false;
     const selection = modelSelectionForAgent(
       null,
       null,

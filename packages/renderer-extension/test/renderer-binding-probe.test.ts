@@ -674,4 +674,69 @@ describe("Renderer host discovery cache", () => {
     expect(cache.status(hostId)).toBeUndefined();
     expect(cache.capability(hostId)).toBeNull();
   });
+
+  it("does not publish a stale capability after pending discovery is invalidated", async () => {
+    const stale = Promise.withResolvers<RemoteHostInspection>();
+    const currentInspection = remoteHostInspectionSchema.parse({
+      protocolMajor: 1,
+      hostId: "ssh:linux-dev",
+      harnesses: { pi: readyRemoteHarness("pi-model-v1.current", "Current Pi") },
+    });
+    const inspectHost = vi
+      .fn<() => Promise<RemoteHostInspection>>()
+      .mockReturnValueOnce(stale.promise)
+      .mockResolvedValueOnce(currentInspection);
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux-dev", cwd: "/srv/current" };
+
+    const staleResult = cache.discover(context, { inspectHost });
+    cache.invalidate(context.hostId);
+    const currentResult = cache.discover(context, { inspectHost });
+    stale.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.stale", "Stale Pi") },
+      }),
+    );
+
+    await expect(staleResult).resolves.toBeNull();
+    await expect(currentResult).resolves.toMatchObject({ inspection: currentInspection });
+    expect(cache.capability(context.hostId)?.inspection).toBe(currentInspection);
+    expect(cache.capability(context.hostId)?.catalogs.pi?.models[0]?.label).toBe("Current Pi");
+  });
+
+  it("starts a new generation when the same host is reconciled with a different cwd", async () => {
+    const stale = Promise.withResolvers<RemoteHostInspection>();
+    const current = Promise.withResolvers<RemoteHostInspection>();
+    const inspectHost = vi
+      .fn<() => Promise<RemoteHostInspection>>()
+      .mockReturnValueOnce(stale.promise)
+      .mockReturnValueOnce(current.promise);
+    const cache = createRendererHostDiscoveryCache();
+    const first = cache.discover({ hostId: "ssh:linux", cwd: "/srv/first" }, { inspectHost });
+    const second = cache.discover({ hostId: "ssh:linux", cwd: "/srv/second" }, { inspectHost });
+
+    expect(inspectHost).toHaveBeenCalledTimes(2);
+    current.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: "ssh:linux",
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.second", "Second cwd") },
+      }),
+    );
+    stale.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: "ssh:linux",
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.first", "First cwd") },
+      }),
+    );
+
+    await expect(first).resolves.toBeNull();
+    await expect(second).resolves.toMatchObject({
+      hostContext: { hostId: "ssh:linux", cwd: "/srv/second" },
+    });
+    expect(cache.capability("ssh:linux")?.catalogs.pi?.models[0]?.label).toBe("Second cwd");
+  });
 });

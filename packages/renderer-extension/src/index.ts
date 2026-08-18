@@ -86,6 +86,7 @@ export {
   GROK_TRANSPORT_MODEL_PREFIX,
   claudeTransportModelId,
   decodeClaudeTransportModelId,
+  draftPrewarmPolicyMatchesHost,
   decodeDeepSeekHarnessTransportModelId,
   deepSeekHarnessTransportModelId,
   decodeGrokTransportModelId,

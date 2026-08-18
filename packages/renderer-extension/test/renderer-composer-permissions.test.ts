@@ -1,6 +1,10 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { isNativePermissionModeControlCandidate } from "../src/renderer-composer-dom.js";
+import {
+  createRemoteComposerLifecycle,
+  isNativePermissionModeControlCandidate,
+  type ComposerHostContext,
+} from "../src/renderer-composer-dom.js";
 
 function nativePermissionButton(
   options: {
@@ -71,5 +75,146 @@ describe("versioned native Permission Mode control ownership", () => {
     expect(
       isNativePermissionModeControlCandidate(nativePermissionButton({ codexhost: true })),
     ).toBe(false);
+  });
+});
+
+describe("remote Composer mounting lifecycle", () => {
+  it("keeps stock UI while probing and mounts only ready remote Harnesses", async () => {
+    const composer = {} as Element;
+    const inspection = Promise.withResolvers<{
+      harnesses: Record<string, { status: string }>;
+    }>();
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const binding = {};
+    const context: ComposerHostContext = { hostId: "ssh:linux", cwd: "/srv/opaque" };
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: () => ({ identity: binding, inspect: () => inspection.promise }),
+      mount,
+      unmount,
+    });
+
+    expect(lifecycle.reconcile(composer)).toBe(true);
+    expect(mount).not.toHaveBeenCalled();
+    expect(unmount).not.toHaveBeenCalled();
+
+    inspection.resolve({
+      harnesses: {
+        pi: { status: "ready" },
+        "claude-code": { status: "unavailable" },
+        grok: { status: "error" },
+      },
+    });
+    await inspection.promise;
+    await Promise.resolve();
+
+    expect(mount).toHaveBeenCalledWith(
+      composer,
+      expect.objectContaining({
+        context: { hostId: "ssh:linux", cwd: "/srv/opaque" },
+        identity: binding,
+        readyHarnessIds: ["pi"],
+      }),
+    );
+    lifecycle.dispose();
+  });
+
+  it.each(["missing method", "request failure", "protocol mismatch", "host mismatch"])(
+    "preserves stock UI for %s",
+    async () => {
+      const composer = {} as Element;
+      const mount = vi.fn();
+      const unmount = vi.fn();
+      const lifecycle = createRemoteComposerLifecycle({
+        context: () => ({ hostId: "ssh:linux" }),
+        eligible: () => true,
+        binding: () => ({ identity: {}, inspect: async () => null }),
+        mount,
+        unmount,
+      });
+
+      expect(lifecycle.reconcile(composer)).toBe(true);
+      await Promise.resolve();
+      await Promise.resolve();
+
+      expect(mount).not.toHaveBeenCalled();
+      expect(unmount).not.toHaveBeenCalled();
+      lifecycle.dispose();
+    },
+  );
+
+  it("removes a mounted remote control when its host or cwd changes", async () => {
+    const composer = {} as Element;
+    const binding = {};
+    let context: ComposerHostContext | null = { hostId: "ssh:first", cwd: "/srv/first" };
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: () => ({
+        identity: binding,
+        inspect: async () => ({ harnesses: { pi: { status: "ready" } } }),
+      }),
+      mount,
+      unmount,
+    });
+
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledOnce();
+
+    context = { hostId: "ssh:second", cwd: "/srv/second" };
+    lifecycle.reconcile(composer);
+    expect(unmount).toHaveBeenCalledWith(composer);
+    lifecycle.dispose();
+  });
+
+  it("does not mount a stale promise into a recycled local or remote Composer", async () => {
+    const composer = {} as Element;
+    const stale = Promise.withResolvers<{ harnesses: Record<string, { status: string }> }>();
+    const current = Promise.withResolvers<{ harnesses: Record<string, { status: string }> }>();
+    const firstBinding = {};
+    const secondBinding = {};
+    let context: ComposerHostContext | null = { hostId: "ssh:first", cwd: "/srv/first" };
+    let identity = firstBinding;
+    let inspect = () => stale.promise;
+    const mount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: () => ({ identity, inspect }),
+      mount,
+      unmount: vi.fn(),
+    });
+
+    lifecycle.reconcile(composer);
+    context = { hostId: "local" };
+    lifecycle.reconcile(composer);
+    stale.resolve({ harnesses: { pi: { status: "ready" } } });
+    await stale.promise;
+    await Promise.resolve();
+    expect(mount).not.toHaveBeenCalled();
+
+    context = { hostId: "ssh:second", cwd: "/srv/second" };
+    identity = secondBinding;
+    inspect = () => current.promise;
+    lifecycle.reconcile(composer);
+    current.resolve({ harnesses: { "claude-code": { status: "ready" } } });
+    await current.promise;
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledOnce();
+    expect(mount).toHaveBeenCalledWith(
+      composer,
+      expect.objectContaining({
+        context: { hostId: "ssh:second", cwd: "/srv/second" },
+        identity: secondBinding,
+        readyHarnessIds: ["claude-code"],
+      }),
+    );
+    lifecycle.dispose();
   });
 });

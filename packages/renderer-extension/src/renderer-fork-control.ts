@@ -7,6 +7,7 @@ import {
 
 import type { RendererModelClient } from "./renderer-model-client.js";
 import {
+  SIDEBAR_THREAD_HOST_ID_ATTRIBUTE,
   SIDEBAR_THREAD_ROW_SELECTOR,
   threadIdFromSidebarRowElement,
 } from "./renderer-sidebar-agent-icons.js";
@@ -17,6 +18,7 @@ const OPEN_THREAD_TIMEOUT_MS = 5_000;
 
 export interface RendererForkTarget {
   control: object;
+  hostId: string;
   isProjectlessConversation: boolean;
   threadId: HostThreadId;
   turnId: HostTurnId;
@@ -24,7 +26,7 @@ export interface RendererForkTarget {
 
 export interface RendererForkDom {
   listen(onFork: (target: RendererForkTarget) => boolean): () => void;
-  openThread(threadId: HostThreadId): Promise<void>;
+  openThread(threadId: HostThreadId, hostId: string): Promise<void>;
   replay(target: RendererForkTarget): void;
 }
 
@@ -83,13 +85,13 @@ export function rendererForkTargetFromButton(button: HTMLButtonElement): Rendere
     turnIds.size !== 1 ||
     !turnIds.has(turnId.data) ||
     hostIds.size !== 1 ||
-    !hostIds.has("local") ||
     projectlessStates.size !== 1
   ) {
     return null;
   }
   return {
     control: button,
+    hostId: hostIds.values().next().value as string,
     isProjectlessConversation: projectlessStates.has(true),
     threadId: threadId.data,
     turnId: turnId.data,
@@ -125,10 +127,15 @@ class BrowserRendererForkDom implements RendererForkDom {
     target.control.click();
   }
 
-  openThread(threadId: HostThreadId): Promise<void> {
+  openThread(threadId: HostThreadId, hostId: string): Promise<void> {
     const find = (): HTMLElement | null => {
       for (const row of document.querySelectorAll<HTMLElement>(SIDEBAR_THREAD_ROW_SELECTOR)) {
-        if (threadIdFromSidebarRowElement(row) === threadId) return row;
+        if (
+          row.getAttribute(SIDEBAR_THREAD_HOST_ID_ATTRIBUTE) === hostId &&
+          threadIdFromSidebarRowElement(row) === threadId
+        ) {
+          return row;
+        }
       }
       return null;
     };
@@ -159,7 +166,7 @@ class BrowserRendererForkDom implements RendererForkDom {
 }
 
 export function installRendererForkControl(options: {
-  getClient(): RendererModelClient | null;
+  getClient(hostId: string): RendererModelClient | null;
   dom?: RendererForkDom;
   reportError?(error: unknown): void;
 }): RendererForkControl {
@@ -168,9 +175,9 @@ export function installRendererForkControl(options: {
   let disposed = false;
   const stop = dom.listen((target) => {
     if (disposed) return false;
-    const client = options.getClient();
+    const client = options.getClient(target.hostId);
     if (!client) return false;
-    const key = `${target.threadId}\u0000${target.turnId}`;
+    const key = `${target.hostId}\u0000${target.threadId}\u0000${target.turnId}`;
     if (pending.has(key)) return true;
     pending.add(key);
     void client
@@ -189,7 +196,7 @@ export function installRendererForkControl(options: {
           threadId: target.threadId,
           lastTurnId: target.turnId,
         });
-        if (!disposed) await dom.openThread(result.threadId);
+        if (!disposed) await dom.openThread(result.threadId, target.hostId);
       })
       .catch((error: unknown) => options.reportError?.(error))
       .finally(() => pending.delete(key));

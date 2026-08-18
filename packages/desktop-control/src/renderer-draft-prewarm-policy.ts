@@ -34,7 +34,12 @@ const FIND_REQUEST_MANAGER_EXPRESSION = `(() => {
     element = element.parentElement;
   }
   const managers = new Set();
+  const hostIds = new Set();
   for (let depth = 0; fiber != null && depth < 200; depth += 1, fiber = fiber.return) {
+    const props = fiber.memoizedProps;
+    if (props != null && typeof props.permissionsHostId === 'string') {
+      hostIds.add(props.permissionsHostId);
+    }
     let hook = fiber.memoizedState;
     for (let index = 0; hook != null && index < 120; index += 1, hook = hook.next) {
       const value = hook.memoizedState;
@@ -51,7 +56,13 @@ const FIND_REQUEST_MANAGER_EXPRESSION = `(() => {
       }
     }
   }
-  const manager = managers.size === 1 ? managers.values().next().value : null;
+  const targetHostId = hostIds.size === 1 ? hostIds.values().next().value : null;
+  const matchingManagers = [...managers].filter((candidate) => {
+    const candidateClient = candidate.requestClient ?? candidate;
+    return targetHostId != null &&
+      (candidate.getHostId?.() ?? candidateClient.hostId) === targetHostId;
+  });
+  const manager = matchingManagers.length === 1 ? matchingManagers[0] : null;
   const requestClient =
     manager != null &&
     typeof manager.requestClient?.sendRequest === 'function' &&
@@ -60,8 +71,8 @@ const FIND_REQUEST_MANAGER_EXPRESSION = `(() => {
       ? manager.requestClient
       : manager;
   return {
-    candidateCount: managers.size,
-    hostId: manager?.getHostId?.() ?? requestClient?.hostId ?? null,
+    candidateCount: matchingManagers.length,
+    hostId: targetHostId,
     manager: requestClient,
     prewarmedThreadManager: manager?.prewarmedThreadManager ?? null,
   };

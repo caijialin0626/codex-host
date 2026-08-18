@@ -12,6 +12,7 @@ import {
   PI_TRANSPORT_MODEL_ID,
   claudeTransportModelId,
   decodeClaudeTransportModelId,
+  draftPrewarmPolicyMatchesHost,
   findActivePrewarmTargets,
   findComposerModelTarget,
   isClaudeTransportModelId,
@@ -90,6 +91,24 @@ describe("current Codex Renderer Agent adapter", () => {
     expect(transitionRendererAdapterStatus(status, ready, publish)).toBe(false);
     expect(status).toEqual({ ...ready, modelUpdates: 0 });
     expect(publish).toHaveBeenCalledOnce();
+  });
+
+  it("accepts draft routing only for the exact native host", () => {
+    const policy = {
+      state: "ready" as const,
+      hostId: "ssh:linux",
+      select: vi.fn(),
+      clear: vi.fn(),
+    };
+
+    expect(draftPrewarmPolicyMatchesHost(policy, { hostId: "ssh:linux" })).toBe(true);
+    expect(draftPrewarmPolicyMatchesHost(policy, { hostId: "local" })).toBe(false);
+    expect(
+      draftPrewarmPolicyMatchesHost(
+        { state: "ready", select: vi.fn(), clear: vi.fn() },
+        { hostId: "ssh:linux" },
+      ),
+    ).toBe(false);
   });
 
   it("rejects a legacy request manager whose effective bridge lacks a host ID", () => {

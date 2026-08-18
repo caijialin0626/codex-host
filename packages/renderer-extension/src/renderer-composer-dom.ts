@@ -45,6 +45,145 @@ export interface ComposerHostContext {
   hostId: string;
   cwd?: string;
 }
+
+interface RemoteComposerInspection {
+  harnesses: Record<string, { status: string }>;
+}
+
+interface RemoteComposerBinding {
+  identity: object;
+  inspect(): Promise<RemoteComposerInspection | null>;
+}
+
+export interface RemoteComposerMount {
+  context: ComposerHostContext;
+  identity: object;
+  inspection: RemoteComposerInspection;
+  readyHarnessIds: string[];
+  generation: number;
+}
+
+export interface RemoteComposerLifecycle {
+  reconcile(composer: Element): boolean;
+  invalidate(composer: Element): void;
+  dispose(): void;
+}
+
+function sameComposerHostContext(first: ComposerHostContext, second: ComposerHostContext): boolean {
+  return first.hostId === second.hostId && first.cwd === second.cwd;
+}
+
+export function createRemoteComposerLifecycle(options: {
+  context(composer: Element): ComposerHostContext | null;
+  eligible(composer: Element): boolean;
+  binding(composer: Element, context: ComposerHostContext): RemoteComposerBinding | null;
+  mount(composer: Element, mounted: RemoteComposerMount): void;
+  unmount(composer: Element): void;
+  invalidate?(context: ComposerHostContext): void;
+}): RemoteComposerLifecycle {
+  interface Entry {
+    context: ComposerHostContext;
+    generation: number;
+    identity: object;
+    mounted: boolean;
+  }
+  const entries = new Map<Element, Entry>();
+  const generations = new WeakMap<Element, number>();
+  let disposed = false;
+
+  const invalidate = (composer: Element): void => {
+    const entry = entries.get(composer);
+    generations.set(composer, (generations.get(composer) ?? 0) + 1);
+    entries.delete(composer);
+    if (entry) options.invalidate?.(entry.context);
+    if (entry?.mounted) options.unmount(composer);
+  };
+
+  return {
+    reconcile(composer) {
+      if (disposed) return false;
+      const context = options.context(composer);
+      if (!context || context.hostId === "local") {
+        invalidate(composer);
+        return false;
+      }
+      if (!options.eligible(composer)) {
+        invalidate(composer);
+        return true;
+      }
+      const binding = options.binding(composer, context);
+      if (!binding) {
+        invalidate(composer);
+        return true;
+      }
+      const current = entries.get(composer);
+      if (
+        current &&
+        current.identity === binding.identity &&
+        sameComposerHostContext(current.context, context)
+      ) {
+        return true;
+      }
+      invalidate(composer);
+      const generation = (generations.get(composer) ?? 0) + 1;
+      generations.set(composer, generation);
+      const entry: Entry = {
+        context: { ...context },
+        generation,
+        identity: binding.identity,
+        mounted: false,
+      };
+      entries.set(composer, entry);
+      void binding
+        .inspect()
+        .then((inspection) => {
+          if (!inspection || disposed || entries.get(composer) !== entry) return;
+          const currentContext = options.context(composer);
+          if (
+            !currentContext ||
+            !sameComposerHostContext(currentContext, entry.context) ||
+            !options.eligible(composer)
+          ) {
+            invalidate(composer);
+            return;
+          }
+          const currentBinding = options.binding(composer, currentContext);
+          if (!currentBinding || currentBinding.identity !== entry.identity) {
+            invalidate(composer);
+            return;
+          }
+          const readyHarnessIds = Object.entries(inspection.harnesses)
+            .filter(([, harness]) => harness.status === "ready")
+            .map(([harnessId]) => harnessId);
+          if (readyHarnessIds.length === 0) {
+            entries.delete(composer);
+            return;
+          }
+          entry.mounted = true;
+          options.mount(composer, {
+            context: entry.context,
+            identity: entry.identity,
+            inspection,
+            readyHarnessIds,
+            generation: entry.generation,
+          });
+        })
+        .catch(() => {
+          if (entries.get(composer) === entry) entries.delete(composer);
+        });
+      return true;
+    },
+    invalidate,
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      for (const [composer, entry] of entries) {
+        if (entry.mounted) options.unmount(composer);
+      }
+      entries.clear();
+    },
+  };
+}
 export type ExternalModelControlView = RendererModelControlView;
 export type ExternalPermissionModeControlView = RendererPermissionModeControlView;
 export type PiModelControlView = ExternalModelControlView;
