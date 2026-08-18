@@ -33,9 +33,14 @@ import {
   threadOwnershipListResultSchema,
   updateCheckResultSchema,
   updateEmptyParamsSchema,
+  remoteHostInspectParamsSchema,
+  remoteHostInspectionSchema,
+  REMOTE_HOST_INSPECT_METHOD,
+  REMOTE_HOST_PROTOCOL_MAJOR,
   updateStartResultSchema,
   updateStatusResultSchema,
   type AccountCreditsSnapshot,
+  type RemoteHostInspection,
   type HarnessModelRef,
   type HarnessPermissionModeId,
   type HarnessThinkingOptionId,
@@ -473,6 +478,10 @@ export class AppServerHost {
         request.method === "codexhost/update/status"
       ) {
         this.#dispatchDesktopRequest(() => this.#handleUpdateRequest(request));
+        continue;
+      }
+      if (request.method === REMOTE_HOST_INSPECT_METHOD) {
+        this.#dispatchDesktopRequest(() => this.#inspectHost(request));
         continue;
       }
       if (request.method === "codexhost/harness/inspect") {
@@ -962,6 +971,54 @@ export class AppServerHost {
     await this.#writer.json(
       rpcEnvelope(request, { result: jsonValueSchema.parse(validated.data) }),
     );
+  }
+
+  async #inspectHost(request: JsonRpcRequest): Promise<void> {
+    const params = remoteHostInspectParamsSchema.safeParse(request.params);
+    if (!params.success) {
+      await this.#writer.json(rpcError(request, -32602, "Invalid Host inspection params"));
+      return;
+    }
+    const entries = await Promise.all(
+      [...this.#externalAdapters].map(async ([harnessId, adapter]) => {
+        let inspection: unknown;
+        try {
+          inspection = await adapter.inspect({
+            ...(params.data.cwd ? { cwd: params.data.cwd } : {}),
+          });
+        } catch (error) {
+          return [
+            harnessId,
+            {
+              status: "error",
+              error: { code: "inspectionFailed", message: errorMessage(error), retryable: true },
+            },
+          ] as const;
+        }
+        const validated = harnessInspectionSchema.safeParse(inspection);
+        if (!validated.success) {
+          return [
+            harnessId,
+            {
+              status: "error",
+              error: {
+                code: "inspectionFailed",
+                message: "Harness inspection returned an invalid result",
+                retryable: false,
+              },
+            },
+          ] as const;
+        }
+        return [harnessId, validated.data] as const;
+      }),
+    );
+    const harnesses = Object.fromEntries(entries) as RemoteHostInspection["harnesses"];
+    const result = remoteHostInspectionSchema.parse({
+      protocolMajor: REMOTE_HOST_PROTOCOL_MAJOR,
+      hostId: params.data.hostId,
+      harnesses,
+    });
+    await this.#writer.json(rpcEnvelope(request, { result: jsonValueSchema.parse(result) }));
   }
 
   async #inspectThread(request: JsonRpcRequest): Promise<void> {

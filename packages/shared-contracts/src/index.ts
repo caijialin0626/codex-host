@@ -150,6 +150,13 @@ export type {
   UpdateStatus,
   UpdateStatusResult,
 } from "./updates.js";
+export {
+  REMOTE_HOST_INSPECT_METHOD,
+  REMOTE_HOST_PROTOCOL_MAJOR,
+  remoteHostInspectionSchema,
+  remoteHostInspectParamsSchema,
+} from "./remote-host.js";
+export type { RemoteHostInspection, RemoteHostInspectParams } from "./remote-host.js";
 export { WORKSPACE_CONTRACT_VERSION } from "./version.js";
 
 export const workspaceContractVersionSchema = z.literal(WORKSPACE_CONTRACT_VERSION);

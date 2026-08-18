@@ -22,6 +22,7 @@ import {
   harnessPermissionModeIdSchema,
   hostThreadIdSchema,
   hostTurnIdSchema,
+  REMOTE_HOST_INSPECT_METHOD,
 } from "@codexhost/shared-contracts";
 
 import { AppServerHost, type HostUpdateCoordinator } from "../src/index.js";
@@ -3802,6 +3803,80 @@ describe("AppServerHost HarnessAdapter projection", () => {
       result: { source: "official" },
     });
     expect(fixture.adapter.sessions).toHaveLength(0);
+    await stopFixture(fixture);
+  });
+
+  it("inspects every configured adapter with the remote cwd and echoes host ID", async () => {
+    const pi = new FakeHarnessAdapter(harnessIdSchema.parse("pi"));
+    const claude = new FakeHarnessAdapter(harnessIdSchema.parse("claude-code"));
+    const fixture = createFixture({
+      externalAdapters: new Map<ExternalHarnessId, FakeHarnessAdapter>([
+        ["pi", pi],
+        ["claude-code", claude],
+      ]),
+    });
+    const officialWrite = vi.fn();
+    fixture.official.stdin.on("data", officialWrite);
+
+    writeRequest(fixture.desktopInput, {
+      id: 100,
+      method: REMOTE_HOST_INSPECT_METHOD,
+      params: { protocolMajor: 1, hostId: "remote-host-42", cwd: "/remote/project" },
+    });
+    const response = await fixture.collector.waitFor((message) => requestId(message, 100));
+    expect(response).toMatchObject({
+      id: 100,
+      result: {
+        protocolMajor: 1,
+        hostId: "remote-host-42",
+        harnesses: {
+          pi: { status: "ready" },
+          "claude-code": { status: "ready" },
+        },
+      },
+    });
+    expect(pi.inspectionCalls).toBe(1);
+    expect(claude.inspectionCalls).toBe(1);
+    expect(officialWrite).not.toHaveBeenCalled();
+    await stopFixture(fixture);
+  });
+
+  it("returns JSON-RPC errors for malformed host inspect params", async () => {
+    const fixture = createFixture();
+
+    writeRequest(fixture.desktopInput, {
+      id: 101,
+      method: REMOTE_HOST_INSPECT_METHOD,
+      params: { protocolMajor: 1, hostId: "" },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 101)),
+    ).resolves.toMatchObject({ error: { code: -32602 } });
+
+    writeRequest(fixture.desktopInput, {
+      id: 102,
+      method: REMOTE_HOST_INSPECT_METHOD,
+      params: { protocolMajor: 2, hostId: "remote-host" },
+    });
+    await expect(
+      fixture.collector.waitFor((message) => requestId(message, 102)),
+    ).resolves.toMatchObject({ error: { code: -32602 } });
+
+    await stopFixture(fixture);
+  });
+
+  it("does not forward host inspect to the official app-server", async () => {
+    const fixture = createFixture();
+    const officialWrite = vi.fn();
+    fixture.official.stdin.on("data", officialWrite);
+
+    writeRequest(fixture.desktopInput, {
+      id: 103,
+      method: REMOTE_HOST_INSPECT_METHOD,
+      params: { protocolMajor: 1, hostId: "remote-host" },
+    });
+    await fixture.collector.waitFor((message) => requestId(message, 103));
+    expect(officialWrite).not.toHaveBeenCalled();
     await stopFixture(fixture);
   });
 });
