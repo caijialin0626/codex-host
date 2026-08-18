@@ -5,6 +5,10 @@ import {
   isNativePermissionModeControlCandidate,
   type ComposerHostContext,
 } from "../src/renderer-composer-dom.js";
+import {
+  rendererDraftPrewarmPolicyForHost,
+  type RendererDraftPrewarmPolicy,
+} from "../src/versioned-renderer-adapter.js";
 
 function nativePermissionButton(
   options: {
@@ -145,6 +149,29 @@ describe("remote Composer mounting lifecycle", () => {
     },
   );
 
+  it("contains a synchronous remote inspection failure and keeps stock UI", () => {
+    const composer = {} as Element;
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => ({ hostId: "ssh:linux" }),
+      eligible: () => true,
+      binding: () => ({
+        identity: {},
+        inspect: () => {
+          throw new Error("bridge disconnected");
+        },
+      }),
+      mount,
+      unmount,
+    });
+
+    expect(() => lifecycle.reconcile(composer)).not.toThrow();
+    expect(mount).not.toHaveBeenCalled();
+    expect(unmount).not.toHaveBeenCalled();
+    lifecycle.dispose();
+  });
+
   it("removes a mounted remote control when its host or cwd changes", async () => {
     const composer = {} as Element;
     const binding = {};
@@ -214,6 +241,148 @@ describe("remote Composer mounting lifecycle", () => {
         identity: secondBinding,
         readyHarnessIds: ["claude-code"],
       }),
+    );
+    lifecycle.dispose();
+  });
+
+  it("keeps stock UI across local-to-remote and remote-host policy transitions", async () => {
+    const composer = {} as Element;
+    const identity = {};
+    let context: ComposerHostContext = { hostId: "local" };
+    const policyForHost = (hostId: string): RendererDraftPrewarmPolicy => ({
+      state: "ready",
+      hostId,
+      select: vi.fn(),
+      clear: vi.fn(),
+    });
+    const policyTarget: { __codexhostDraftPrewarmPolicyV1?: RendererDraftPrewarmPolicy } = {
+      __codexhostDraftPrewarmPolicyV1: policyForHost("local"),
+    };
+    const inspect = vi.fn(async () => ({ harnesses: { pi: { status: "ready" } } }));
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      ready: (candidate) => rendererDraftPrewarmPolicyForHost(policyTarget, candidate) !== null,
+      binding: () => ({ identity, inspect }),
+      mount,
+      unmount,
+    });
+
+    expect(lifecycle.reconcile(composer)).toBe(false);
+    context = { hostId: "ssh:first" };
+    expect(lifecycle.reconcile(composer)).toBe(true);
+    await Promise.resolve();
+    expect(inspect).not.toHaveBeenCalled();
+    expect(mount).not.toHaveBeenCalled();
+
+    policyTarget.__codexhostDraftPrewarmPolicyV1 = policyForHost("ssh:first");
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledOnce();
+
+    delete policyTarget.__codexhostDraftPrewarmPolicyV1;
+    lifecycle.reconcile(composer);
+    expect(unmount).toHaveBeenCalledWith(composer);
+    expect(inspect).toHaveBeenCalledOnce();
+
+    policyTarget.__codexhostDraftPrewarmPolicyV1 = policyForHost("ssh:first");
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledTimes(2);
+
+    context = { hostId: "ssh:second" };
+    lifecycle.reconcile(composer);
+    expect(unmount).toHaveBeenCalledWith(composer);
+    expect(inspect).toHaveBeenCalledTimes(2);
+
+    policyTarget.__codexhostDraftPrewarmPolicyV1 = policyForHost("ssh:second");
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledTimes(3);
+    expect(mount).toHaveBeenLastCalledWith(
+      composer,
+      expect.objectContaining({ context: { hostId: "ssh:second" } }),
+    );
+    lifecycle.dispose();
+  });
+
+  it("removes mounted controls when a stable bridge becomes unavailable", async () => {
+    const composer = {} as Element;
+    const identity = {};
+    let now = 0;
+    const inspect = vi
+      .fn<() => Promise<{ harnesses: Record<string, { status: string }> } | null>>()
+      .mockResolvedValueOnce({ harnesses: { pi: { status: "ready" } } })
+      .mockResolvedValueOnce(null);
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => ({ hostId: "ssh:linux" }),
+      eligible: () => true,
+      binding: () => ({ identity, inspect }),
+      mount,
+      unmount,
+      refreshIntervalMs: 1_000,
+      now: () => now,
+    });
+
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(mount).toHaveBeenCalledOnce();
+
+    now = 1_000;
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(inspect).toHaveBeenNthCalledWith(1, false);
+    expect(inspect).toHaveBeenNthCalledWith(2, true);
+    expect(unmount).toHaveBeenCalledWith(composer);
+    lifecycle.dispose();
+  });
+
+  it("replaces mounted controls when the stable bridge ready set changes", async () => {
+    const composer = {} as Element;
+    const identity = {};
+    let now = 0;
+    const inspect = vi
+      .fn<() => Promise<{ harnesses: Record<string, { status: string }> } | null>>()
+      .mockResolvedValueOnce({ harnesses: { pi: { status: "ready" } } })
+      .mockResolvedValueOnce({ harnesses: { "claude-code": { status: "ready" } } });
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => ({ hostId: "ssh:linux" }),
+      eligible: () => true,
+      binding: () => ({ identity, inspect }),
+      mount,
+      unmount,
+      refreshIntervalMs: 1_000,
+      now: () => now,
+    });
+
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    now = 1_000;
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(unmount).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenNthCalledWith(2, true);
+    expect(mount).toHaveBeenCalledTimes(2);
+    expect(mount).toHaveBeenLastCalledWith(
+      composer,
+      expect.objectContaining({ readyHarnessIds: ["claude-code"] }),
     );
     lifecycle.dispose();
   });

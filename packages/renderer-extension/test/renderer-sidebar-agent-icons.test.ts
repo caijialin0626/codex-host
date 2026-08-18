@@ -30,6 +30,7 @@ class FakeRow implements SidebarAgentIconRow {
   constructor(
     public id: string | null,
     public draft: string | null = null,
+    public host = "local",
   ) {}
 
   isConnected(): boolean {
@@ -38,6 +39,10 @@ class FakeRow implements SidebarAgentIconRow {
 
   threadId(): string | null {
     return this.id;
+  }
+
+  hostId(): string | null {
+    return this.host;
   }
 
   draftId(): string | null {
@@ -261,6 +266,83 @@ describe("Renderer sidebar Agent ownership", () => {
       threadIds: ["codex-thread", "pi-thread", "claude-thread", "unknown-thread"],
     });
     expect(rows.map((row) => row.agent)).toEqual([null, "pi", "claude-code", null]);
+    control.dispose();
+  });
+
+  it("routes ownership by exact row host and isolates colliding thread IDs", async () => {
+    const localRow = new FakeRow("shared-thread", null, "local");
+    const remoteRow = new FakeRow("shared-thread", null, "ssh:linux");
+    const dom = new FakeDom([localRow, remoteRow]);
+    const local = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({
+        threadId,
+        owner: "external" as const,
+        harnessId: PI_HARNESS_ID,
+      })),
+    }));
+    const remote = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({
+        threadId,
+        owner: "external" as const,
+        harnessId: CLAUDE_CODE_HARNESS_ID,
+      })),
+    }));
+    const getClient = vi.fn((hostId: string) =>
+      hostId === "local" ? local : hostId === "ssh:linux" ? remote : null,
+    );
+    const control = installRendererSidebarAgentIcons({ getClient, dom });
+
+    await settle();
+
+    expect(getClient).toHaveBeenCalledWith("local");
+    expect(getClient).toHaveBeenCalledWith("ssh:linux");
+    expect(local.listThreadOwnership).toHaveBeenCalledWith({ threadIds: ["shared-thread"] });
+    expect(remote.listThreadOwnership).toHaveBeenCalledWith({ threadIds: ["shared-thread"] });
+    expect(localRow.agent).toBe("pi");
+    expect(remoteRow.agent).toBe("claude-code");
+    control.dispose();
+  });
+
+  it("clears a remote row instead of falling through to the local ownership client", async () => {
+    const row = new FakeRow("remote-thread", null, "ssh:missing");
+    row.agent = "pi";
+    const dom = new FakeDom([row]);
+    const local = clientWith(async () => ({ threads: [] }));
+    const getClient = vi.fn((hostId: string) => (hostId === "local" ? local : null));
+    const control = installRendererSidebarAgentIcons({ getClient, dom });
+
+    await settle();
+
+    expect(getClient).toHaveBeenCalledWith("ssh:missing");
+    expect(local.listThreadOwnership).not.toHaveBeenCalled();
+    expect(row.agent).toBeNull();
+    control.dispose();
+  });
+
+  it("clears cached remote ownership when its exact host client disappears", async () => {
+    const row = new FakeRow("remote-thread", null, "ssh:linux");
+    const dom = new FakeDom([row]);
+    const remote = clientWith(async ({ threadIds }) => ({
+      threads: threadIds.map((threadId) => ({
+        threadId,
+        owner: "external" as const,
+        harnessId: PI_HARNESS_ID,
+      })),
+    }));
+    let exactClient: RendererModelClient | null = remote;
+    const control = installRendererSidebarAgentIcons({
+      getClient: (hostId) => (hostId === "ssh:linux" ? exactClient : null),
+      dom,
+    });
+
+    await settle();
+    expect(row.agent).toBe("pi");
+
+    exactClient = null;
+    control.refresh();
+    await settle();
+
+    expect(row.agent).toBeNull();
     control.dispose();
   });
 

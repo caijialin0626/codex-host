@@ -21,11 +21,13 @@ import {
   lateConversationTargetResolution,
   restoredThreadOwnership,
   rendererUsageRefreshDelay,
+  rendererClientForSidebarHost,
   shouldRetryExternalThreadUsage,
   shouldTransferComposerState,
   isLocalComposerHostContext,
 } from "../src/renderer-binding-probe.js";
 import {
+  createRemoteComposerLifecycle,
   editorForElement,
   isComposerInputIntent,
   isComposerSubmissionKey,
@@ -42,8 +44,29 @@ import {
   formatRendererTokenCount,
   rendererUsageTriggerMaxWidth,
 } from "../src/renderer-usage-control.js";
+import type { RendererModelClient } from "../src/renderer-model-client.js";
 
 describe("Renderer Composer DOM behavior", () => {
+  it("selects a sidebar ownership client only from one exact host binding", () => {
+    const local = {} as RendererModelClient;
+    const remote = {} as RendererModelClient;
+    const duplicate = {} as RendererModelClient;
+    const bindings = [
+      { hostId: "local", client: local },
+      { hostId: "ssh:linux", client: remote },
+    ];
+
+    expect(rendererClientForSidebarHost(bindings, "local")).toBe(local);
+    expect(rendererClientForSidebarHost(bindings, "ssh:linux")).toBe(remote);
+    expect(rendererClientForSidebarHost(bindings, "ssh:missing")).toBeNull();
+    expect(
+      rendererClientForSidebarHost(
+        [...bindings, { hostId: "ssh:linux", client: duplicate }],
+        "ssh:linux",
+      ),
+    ).toBeNull();
+  });
+
   it("fails closed unless the composer has an unambiguous local host context", () => {
     expect(isLocalComposerHostContext(null)).toBe(false);
     expect(isLocalComposerHostContext({ hostId: "ssh:linux-dev" })).toBe(false);
@@ -738,5 +761,119 @@ describe("Renderer host discovery cache", () => {
       hostContext: { hostId: "ssh:linux", cwd: "/srv/second" },
     });
     expect(cache.capability("ssh:linux")?.catalogs.pi?.models[0]?.label).toBe("Second cwd");
+  });
+
+  it("keeps simultaneous same-host discovery isolated by exact bridge identity", async () => {
+    const first = Promise.withResolvers<RemoteHostInspection>();
+    const second = Promise.withResolvers<RemoteHostInspection>();
+    const firstClient = { inspectHost: vi.fn(() => first.promise) };
+    const secondClient = { inspectHost: vi.fn(() => second.promise) };
+    const firstIdentity = {};
+    const secondIdentity = {};
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux", cwd: "/srv/shared" };
+
+    const firstResult = cache.discover(context, firstClient, firstIdentity);
+    const secondResult = cache.discover(context, secondClient, secondIdentity);
+
+    expect(firstClient.inspectHost).toHaveBeenCalledOnce();
+    expect(secondClient.inspectHost).toHaveBeenCalledOnce();
+    expect(cache.capability(context.hostId)).toBeNull();
+
+    first.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.first", "First bridge") },
+      }),
+    );
+    second.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: {
+          "claude-code": readyRemoteHarness("claude-model-v1.second", "Second bridge"),
+        },
+      }),
+    );
+
+    await expect(firstResult).resolves.toMatchObject({
+      catalogs: { pi: { models: [{ label: "First bridge" }] } },
+    });
+    await expect(secondResult).resolves.toMatchObject({
+      catalogs: { "claude-code": { models: [{ label: "Second bridge" }] } },
+    });
+    expect(cache.capability(context.hostId, firstIdentity)?.catalogs.pi).toBeDefined();
+    expect(cache.capability(context.hostId, secondIdentity)?.catalogs["claude-code"]).toBeDefined();
+    expect(cache.capability(context.hostId)).toBeNull();
+  });
+
+  it("mounts simultaneous same-host composers only from their own exact bridges", async () => {
+    const firstComposer = {} as Element;
+    const secondComposer = {} as Element;
+    const firstIdentity = {};
+    const secondIdentity = {};
+    const firstInspection = Promise.withResolvers<RemoteHostInspection>();
+    const secondInspection = Promise.withResolvers<RemoteHostInspection>();
+    const firstClient = { inspectHost: vi.fn(() => firstInspection.promise) };
+    const secondClient = { inspectHost: vi.fn(() => secondInspection.promise) };
+    const cache = createRendererHostDiscoveryCache();
+    const context = { hostId: "ssh:linux", cwd: "/srv/shared" };
+    const mount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => context,
+      eligible: () => true,
+      binding: (composer) => {
+        const first = composer === firstComposer;
+        const identity = first ? firstIdentity : secondIdentity;
+        const client = first ? firstClient : secondClient;
+        return {
+          identity,
+          inspect: async () =>
+            (await cache.discover(context, client, identity))?.inspection ?? null,
+        };
+      },
+      mount,
+      unmount: vi.fn(),
+      invalidate: ({ hostId }, identity) => cache.invalidate(hostId, identity),
+    });
+
+    lifecycle.reconcile(firstComposer);
+    lifecycle.reconcile(secondComposer);
+    expect(firstClient.inspectHost).toHaveBeenCalledOnce();
+    expect(secondClient.inspectHost).toHaveBeenCalledOnce();
+
+    firstInspection.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: { pi: readyRemoteHarness("pi-model-v1.first", "First bridge") },
+      }),
+    );
+    secondInspection.resolve(
+      remoteHostInspectionSchema.parse({
+        protocolMajor: 1,
+        hostId: context.hostId,
+        harnesses: {
+          "claude-code": readyRemoteHarness("claude-model-v1.second", "Second bridge"),
+        },
+      }),
+    );
+    await Promise.all([firstInspection.promise, secondInspection.promise]);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(mount).toHaveBeenCalledWith(
+      firstComposer,
+      expect.objectContaining({ identity: firstIdentity, readyHarnessIds: ["pi"] }),
+    );
+    expect(mount).toHaveBeenCalledWith(
+      secondComposer,
+      expect.objectContaining({
+        identity: secondIdentity,
+        readyHarnessIds: ["claude-code"],
+      }),
+    );
+    lifecycle.dispose();
   });
 });

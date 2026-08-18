@@ -78,6 +78,7 @@ export function threadIdFromSidebarRowElement(element: HTMLElement): string | nu
 
 export interface SidebarAgentIconRow {
   isConnected(): boolean;
+  hostId(): string | null;
   threadId(): string | null;
   draftId(): string | null;
   render(agent: Exclude<RendererAgent, "codex">): void;
@@ -111,6 +112,10 @@ class BrowserSidebarAgentIconRow implements SidebarAgentIconRow {
 
   isConnected(): boolean {
     return this.element.isConnected;
+  }
+
+  hostId(): string | null {
+    return sidebarThreadAttributes(this.element)?.hostId ?? null;
   }
 
   threadId(): string | null {
@@ -191,7 +196,7 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
     const observer = new MutationObserver(onChange);
     observer.observe(this.root, {
       attributes: true,
-      attributeFilter: [SIDEBAR_THREAD_ID_ATTRIBUTE],
+      attributeFilter: [SIDEBAR_THREAD_ID_ATTRIBUTE, SIDEBAR_THREAD_HOST_ID_ATTRIBUTE],
       childList: true,
       subtree: true,
     });
@@ -205,8 +210,12 @@ class BrowserSidebarAgentIconDom implements SidebarAgentIconDom {
 }
 
 export function installRendererSidebarAgentIcons(options: {
-  getClient(): RendererModelClient | null;
-  getLocalAgent?(input: { threadId: string | null; draftId: string | null }): RendererAgent | null;
+  getClient(hostId: string): RendererModelClient | null;
+  getLocalAgent?(input: {
+    hostId: string;
+    threadId: string | null;
+    draftId: string | null;
+  }): RendererAgent | null;
   dom?: SidebarAgentIconDom;
 }): RendererSidebarAgentIcons {
   const dom = options.dom ?? new BrowserSidebarAgentIconDom(document.documentElement);
@@ -218,6 +227,7 @@ export function installRendererSidebarAgentIcons(options: {
   const ownershipRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let disposed = false;
   let scanScheduled = false;
+  const ownershipKey = (hostId: string, threadId: string): string => `${hostId}\u0000${threadId}`;
 
   const scheduleScan = (): void => {
     if (disposed || scanScheduled) return;
@@ -225,66 +235,69 @@ export function installRendererSidebarAgentIcons(options: {
     queueMicrotask(scan);
   };
 
-  const clearOwnershipRetry = (threadId: string): void => {
-    const timer = ownershipRetryTimers.get(threadId);
+  const clearOwnershipRetry = (key: string): void => {
+    const timer = ownershipRetryTimers.get(key);
     if (timer !== undefined) clearTimeout(timer);
-    ownershipRetryTimers.delete(threadId);
-    ownershipRetryAttempts.delete(threadId);
-    provisionalCodex.delete(threadId);
+    ownershipRetryTimers.delete(key);
+    ownershipRetryAttempts.delete(key);
+    provisionalCodex.delete(key);
   };
 
-  const scheduleOwnershipRetry = (threadId: string): void => {
+  const scheduleOwnershipRetry = (key: string): void => {
     if (
       disposed ||
-      !provisionalCodex.has(threadId) ||
-      pending.has(threadId) ||
-      ownershipRetryTimers.has(threadId)
+      !provisionalCodex.has(key) ||
+      pending.has(key) ||
+      ownershipRetryTimers.has(key)
     ) {
       return;
     }
-    const attempt = ownershipRetryAttempts.get(threadId) ?? 0;
+    const attempt = ownershipRetryAttempts.get(key) ?? 0;
     const delay = OWNERSHIP_RETRY_DELAYS_MS[attempt];
     if (delay === undefined) return;
-    ownershipRetryAttempts.set(threadId, attempt + 1);
+    ownershipRetryAttempts.set(key, attempt + 1);
     const timer = setTimeout(() => {
-      ownershipRetryTimers.delete(threadId);
+      ownershipRetryTimers.delete(key);
       if (disposed) return;
-      failed.delete(threadId);
-      ownershipByThread.delete(threadId);
+      failed.delete(key);
+      ownershipByThread.delete(key);
       scheduleScan();
     }, delay);
-    ownershipRetryTimers.set(threadId, timer);
+    ownershipRetryTimers.set(key, timer);
   };
 
   const requestOwnership = (
+    hostId: string,
     threadIds: ReturnType<typeof hostThreadIdSchema.parse>[],
     client: RendererModelClient,
   ): void => {
-    for (const threadId of threadIds) pending.add(threadId);
+    const keys = threadIds.map((threadId) => ownershipKey(hostId, threadId));
+    for (const key of keys) pending.add(key);
     let succeeded = false;
     void Promise.resolve()
       .then(() => client.listThreadOwnership({ threadIds }))
       .then(({ threads }) => {
         if (disposed) return;
         for (const ownership of threads) {
-          ownershipByThread.set(ownership.threadId, rendererAgentForThreadOwnership(ownership));
-          failed.delete(ownership.threadId);
+          const key = ownershipKey(hostId, ownership.threadId);
+          ownershipByThread.set(key, rendererAgentForThreadOwnership(ownership));
+          failed.delete(key);
           if (ownership.owner === "codex") {
-            provisionalCodex.add(ownership.threadId);
-            scheduleOwnershipRetry(ownership.threadId);
+            provisionalCodex.add(key);
+            scheduleOwnershipRetry(key);
           } else {
-            clearOwnershipRetry(ownership.threadId);
+            clearOwnershipRetry(key);
           }
         }
         succeeded = true;
       })
       .catch(() => {
         if (disposed) return;
-        for (const threadId of threadIds) failed.add(threadId);
+        for (const key of keys) failed.add(key);
       })
       .finally(() => {
-        for (const threadId of threadIds) pending.delete(threadId);
-        for (const threadId of threadIds) scheduleOwnershipRetry(threadId);
+        for (const key of keys) pending.delete(key);
+        for (const key of keys) scheduleOwnershipRetry(key);
         if (succeeded) scheduleScan();
       });
   };
@@ -292,21 +305,33 @@ export function installRendererSidebarAgentIcons(options: {
   const scan = (): void => {
     scanScheduled = false;
     if (disposed) return;
-    const unresolved = new Set<ReturnType<typeof hostThreadIdSchema.parse>>();
+    const unresolvedByHost = new Map<string, Set<ReturnType<typeof hostThreadIdSchema.parse>>>();
+    const clientsByHost = new Map<string, RendererModelClient | null>();
+    const clientForHost = (hostId: string): RendererModelClient | null => {
+      if (!clientsByHost.has(hostId)) clientsByHost.set(hostId, options.getClient(hostId));
+      return clientsByHost.get(hostId) ?? null;
+    };
     for (const row of dom.rows()) {
       if (!row.isConnected()) {
         row.clear();
         continue;
       }
+      const hostId = row.hostId();
+      if (typeof hostId !== "string" || hostId.length === 0) {
+        row.clear();
+        continue;
+      }
       const threadId = hostThreadIdSchema.safeParse(row.threadId());
       const localAgent = options.getLocalAgent?.({
+        hostId,
         threadId: threadId.success ? threadId.data : null,
         draftId: row.draftId(),
       });
       if (localAgent !== null && localAgent !== undefined) {
         if (threadId.success) {
-          ownershipByThread.set(threadId.data, localAgent === "codex" ? null : localAgent);
-          clearOwnershipRetry(threadId.data);
+          const key = ownershipKey(hostId, threadId.data);
+          ownershipByThread.set(key, localAgent === "codex" ? null : localAgent);
+          clearOwnershipRetry(key);
         }
         if (localAgent === "codex") row.clear();
         else row.render(localAgent);
@@ -316,22 +341,41 @@ export function installRendererSidebarAgentIcons(options: {
         row.clear();
         continue;
       }
-      if (ownershipByThread.has(threadId.data)) {
-        const agent = ownershipByThread.get(threadId.data);
+      const key = ownershipKey(hostId, threadId.data);
+      if (!clientForHost(hostId)) {
+        ownershipByThread.delete(key);
+        failed.delete(key);
+        clearOwnershipRetry(key);
+        row.clear();
+        continue;
+      }
+      if (ownershipByThread.has(key)) {
+        const agent = ownershipByThread.get(key);
         if (agent) row.render(agent);
         else row.clear();
         continue;
       }
       row.clear();
-      if (!pending.has(threadId.data) && !failed.has(threadId.data)) {
+      if (!pending.has(key) && !failed.has(key)) {
+        let unresolved = unresolvedByHost.get(hostId);
+        if (!unresolved) {
+          unresolved = new Set();
+          unresolvedByHost.set(hostId, unresolved);
+        }
         unresolved.add(threadId.data);
       }
     }
-    const client = options.getClient();
-    if (!client) return;
-    const threadIds = [...unresolved];
-    for (let index = 0; index < threadIds.length; index += THREAD_OWNERSHIP_LIST_MAX_LENGTH) {
-      requestOwnership(threadIds.slice(index, index + THREAD_OWNERSHIP_LIST_MAX_LENGTH), client);
+    for (const [hostId, unresolved] of unresolvedByHost) {
+      const client = clientForHost(hostId);
+      if (!client) continue;
+      const threadIds = [...unresolved];
+      for (let index = 0; index < threadIds.length; index += THREAD_OWNERSHIP_LIST_MAX_LENGTH) {
+        requestOwnership(
+          hostId,
+          threadIds.slice(index, index + THREAD_OWNERSHIP_LIST_MAX_LENGTH),
+          client,
+        );
+      }
     }
   };
 
@@ -341,12 +385,12 @@ export function installRendererSidebarAgentIcons(options: {
   return {
     refresh() {
       failed.clear();
-      for (const threadId of provisionalCodex) {
-        const timer = ownershipRetryTimers.get(threadId);
+      for (const key of provisionalCodex) {
+        const timer = ownershipRetryTimers.get(key);
         if (timer !== undefined) clearTimeout(timer);
-        ownershipRetryTimers.delete(threadId);
-        ownershipRetryAttempts.delete(threadId);
-        ownershipByThread.delete(threadId);
+        ownershipRetryTimers.delete(key);
+        ownershipRetryAttempts.delete(key);
+        ownershipByThread.delete(key);
       }
       scheduleScan();
     },

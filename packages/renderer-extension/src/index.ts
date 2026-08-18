@@ -100,6 +100,7 @@ export {
   isGrokTransportModelId,
   isPiTransportModelId,
   modelSelectionForAgent,
+  rendererDraftPrewarmPolicyForHost,
   grokTransportModelId,
   piTransportModelId,
   PI_TRANSPORT_MODEL_ID,
@@ -112,6 +113,7 @@ export type {
   LockedComposerSelection,
   ModelPowerSelection,
   RendererDraftPrewarmPolicy,
+  RendererDraftPrewarmPolicyTarget,
   RendererAdapterState,
   RendererAdapterStatus,
 } from "./versioned-renderer-adapter.js";

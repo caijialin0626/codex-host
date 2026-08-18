@@ -107,7 +107,7 @@ export interface RendererDraftPrewarmPolicy {
   clear(): Promise<void>;
 }
 
-interface RendererDraftPrewarmPolicyTarget {
+export interface RendererDraftPrewarmPolicyTarget {
   __codexhostDraftPrewarmPolicyV1?: RendererDraftPrewarmPolicy;
   setTimeout(handler: TimerHandler, timeout?: number): number;
 }
@@ -513,6 +513,16 @@ export function draftPrewarmPolicyMatchesHost(
   );
 }
 
+export function rendererDraftPrewarmPolicyForHost(
+  target: Pick<RendererDraftPrewarmPolicyTarget, "__codexhostDraftPrewarmPolicyV1">,
+  context: { hostId: string },
+): RendererDraftPrewarmPolicy | null {
+  const policy = target.__codexhostDraftPrewarmPolicyV1;
+  return isDraftPrewarmPolicyReady(policy) && draftPrewarmPolicyMatchesHost(policy, context)
+    ? policy
+    : null;
+}
+
 export async function waitForRendererDraftPrewarmPolicy(
   target: RendererDraftPrewarmPolicyTarget,
 ): Promise<RendererDraftPrewarmPolicy> {
@@ -628,12 +638,10 @@ export function installCurrentRendererAdapter(): {
     },
   });
 
-  let routingPolicy: RendererDraftPrewarmPolicy | null = null;
   let policyTimer: number | null = null;
   const captureRoutingPolicy = (): boolean => {
     const discovered = window.__codexhostDraftPrewarmPolicyV1;
     if (!isDraftPrewarmPolicyReady(discovered)) return false;
-    routingPolicy = discovered;
     if (policyTimer !== null) {
       window.clearInterval(policyTimer);
       policyTimer = null;
@@ -653,9 +661,11 @@ export function installCurrentRendererAdapter(): {
     permissionModeId?: HarnessPermissionModeId,
     composer?: Element,
   ): boolean => {
-    if (disposed || routingPolicy === null) return false;
+    if (disposed) return false;
     const context = composer ? composerHostContext(composer) : { hostId: "local" };
-    if (!context || !draftPrewarmPolicyMatchesHost(routingPolicy, context)) return false;
+    if (!context) return false;
+    const currentRoutingPolicy = rendererDraftPrewarmPolicyForHost(window, context);
+    if (!currentRoutingPolicy) return false;
     const selection = modelSelectionForAgent(
       null,
       null,
@@ -666,7 +676,7 @@ export function installCurrentRendererAdapter(): {
     );
     const carrier = selection?.model;
     if (carrier !== null && carrier !== undefined && typeof carrier !== "string") return false;
-    if (routingPolicy.select(carrier ?? null)) {
+    if (currentRoutingPolicy.select(carrier ?? null)) {
       modelUpdates += 1;
       liveStatus.modelUpdates = modelUpdates;
     }
@@ -680,8 +690,8 @@ export function installCurrentRendererAdapter(): {
       if (disposed) return;
       disposed = true;
       if (policyTimer !== null) window.clearInterval(policyTimer);
-      routingPolicy?.select(null);
-      routingPolicy = null;
+      const currentRoutingPolicy = window.__codexhostDraftPrewarmPolicyV1;
+      if (isDraftPrewarmPolicyReady(currentRoutingPolicy)) currentRoutingPolicy.select(null);
       forkControl.dispose();
       usageSubscription.dispose();
     },

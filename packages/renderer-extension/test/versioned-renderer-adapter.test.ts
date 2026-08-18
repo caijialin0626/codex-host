@@ -19,6 +19,7 @@ import {
   isDraftPrewarmPolicyReady,
   isMainProcessTitlePolicyReady,
   modelSelectionForAgent,
+  rendererDraftPrewarmPolicyForHost,
   piTransportModelId,
   threadIdFromComposerModelTarget,
 } from "../src/index.js";
@@ -109,6 +110,27 @@ describe("current Codex Renderer Agent adapter", () => {
         { hostId: "ssh:linux" },
       ),
     ).toBe(false);
+  });
+
+  it("reads the current draft policy instead of retaining a previous host policy", () => {
+    const first = {
+      state: "ready" as const,
+      hostId: "ssh:first",
+      select: vi.fn(),
+      clear: vi.fn(),
+    };
+    const second = {
+      state: "ready" as const,
+      hostId: "ssh:second",
+      select: vi.fn(),
+      clear: vi.fn(),
+    };
+    const target = { __codexhostDraftPrewarmPolicyV1: first };
+
+    expect(rendererDraftPrewarmPolicyForHost(target, { hostId: "ssh:first" })).toBe(first);
+    target.__codexhostDraftPrewarmPolicyV1 = second;
+    expect(rendererDraftPrewarmPolicyForHost(target, { hostId: "ssh:first" })).toBeNull();
+    expect(rendererDraftPrewarmPolicyForHost(target, { hostId: "ssh:second" })).toBe(second);
   });
 
   it("rejects a legacy request manager whose effective bridge lacks a host ID", () => {

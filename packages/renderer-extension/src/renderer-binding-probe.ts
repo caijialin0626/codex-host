@@ -48,6 +48,7 @@ import {
   decodeGrokTransportModelId,
   findComposerModelTarget,
   isPiTransportModelId,
+  rendererDraftPrewarmPolicyForHost,
   threadIdFromComposerModelTarget,
   waitForRendererDraftPrewarmPolicy,
   type LockedComposerSelection,
@@ -100,6 +101,7 @@ const externalAgents: readonly ExternalRendererAgent[] = [
   "deepseek-harness",
   "grok",
 ];
+const REMOTE_COMPOSER_REVALIDATION_INTERVAL_MS = 5_000;
 type HarnessAvailability = Partial<Record<ExternalRendererAgent, RendererAgentAvailability>>;
 
 export type RendererHostDiscoveryStatus = "pending" | "compatible" | "unavailable";
@@ -135,10 +137,12 @@ export interface RendererHostDiscoveryCache {
   discover(
     hostContext: ComposerHostContext,
     client: HostInspectionClient,
+    identity?: object,
+    refresh?: boolean,
   ): Promise<RendererHostCapability | null>;
-  status(hostId: string): RendererHostDiscoveryStatus | undefined;
-  capability(hostId: string): RendererHostCapability | null;
-  invalidate(hostId: string): void;
+  status(hostId: string, identity?: object): RendererHostDiscoveryStatus | undefined;
+  capability(hostId: string, identity?: object): RendererHostCapability | null;
+  invalidate(hostId: string, identity?: object): void;
 }
 
 function hostCapability(
@@ -157,20 +161,24 @@ function hostCapability(
 }
 
 export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
-  const entries = new Map<string, HostDiscoveryEntry>();
+  const entries = new Map<object, HostDiscoveryEntry>();
   const matchesContext = (entry: HostDiscoveryEntry, context: ComposerHostContext): boolean => {
     const current =
       entry.status === "compatible" ? entry.capability.hostContext : entry.hostContext;
     return current.hostId === context.hostId && current.cwd === context.cwd;
   };
+  const contextForEntry = (entry: HostDiscoveryEntry): ComposerHostContext =>
+    entry.status === "compatible" ? entry.capability.hostContext : entry.hostContext;
+  const entriesForHost = (hostId: string): HostDiscoveryEntry[] =>
+    [...entries.values()].filter((entry) => contextForEntry(entry).hostId === hostId);
   return {
-    discover(hostContext, client) {
-      const current = entries.get(hostContext.hostId);
-      if (current && matchesContext(current, hostContext)) {
+    discover(hostContext, client, identity = client.inspectHost, refresh = false) {
+      const current = entries.get(identity);
+      if (!refresh && current && matchesContext(current, hostContext)) {
         if (current.status === "compatible") return Promise.resolve(current.capability);
         if (current.status === "pending") return current.promise;
       } else if (current) {
-        entries.delete(hostContext.hostId);
+        entries.delete(identity);
       }
 
       const inspectionRequest = client.inspectHost({
@@ -180,30 +188,48 @@ export function createRendererHostDiscoveryCache(): RendererHostDiscoveryCache {
       });
       const promise = inspectionRequest
         .then((inspection) => {
-          if (entries.get(hostContext.hostId) !== pending) return null;
+          if (entries.get(identity) !== pending) return null;
           const capability = hostCapability(hostContext, inspection);
-          entries.set(hostContext.hostId, { status: "compatible", capability });
+          entries.set(identity, { status: "compatible", capability });
           return capability;
         })
         .catch(() => {
-          if (entries.get(hostContext.hostId) === pending) {
-            entries.set(hostContext.hostId, { status: "unavailable", hostContext });
+          if (entries.get(identity) === pending) {
+            entries.set(identity, { status: "unavailable", hostContext });
           }
           return null;
         });
       const pending: PendingHostDiscovery = { status: "pending", hostContext, promise };
-      entries.set(hostContext.hostId, pending);
+      entries.set(identity, pending);
       return promise;
     },
-    status(hostId) {
-      return entries.get(hostId)?.status;
+    status(hostId, identity) {
+      if (identity) {
+        const entry = entries.get(identity);
+        return entry && contextForEntry(entry).hostId === hostId ? entry.status : undefined;
+      }
+      const matching = entriesForHost(hostId);
+      return matching.length === 1 ? matching[0]?.status : undefined;
     },
-    capability(hostId) {
-      const entry = entries.get(hostId);
+    capability(hostId, identity) {
+      const matching = identity ? undefined : entriesForHost(hostId);
+      const entry = identity
+        ? entries.get(identity)
+        : matching?.length === 1
+          ? matching[0]
+          : undefined;
+      if (entry && contextForEntry(entry).hostId !== hostId) return null;
       return entry?.status === "compatible" ? entry.capability : null;
     },
-    invalidate(hostId) {
-      entries.delete(hostId);
+    invalidate(hostId, identity) {
+      if (identity) {
+        const entry = entries.get(identity);
+        if (entry && contextForEntry(entry).hostId === hostId) entries.delete(identity);
+        return;
+      }
+      for (const [key, entry] of entries) {
+        if (contextForEntry(entry).hostId === hostId) entries.delete(key);
+      }
     },
   };
 }
@@ -399,6 +425,18 @@ interface PendingComposerReplacement {
   sourceModelTarget: readonly unknown[] | null;
 }
 
+export function rendererClientForSidebarHost(
+  bindings: readonly { hostId: string; client: RendererModelClient | null }[],
+  hostId: string,
+): RendererModelClient | null {
+  const clients = new Set(
+    bindings
+      .filter((binding) => binding.hostId === hostId && binding.client !== null)
+      .map((binding) => binding.client as RendererModelClient),
+  );
+  return clients.size === 1 ? (clients.values().next().value ?? null) : null;
+}
+
 type SubmissionTrigger = "click" | "enter" | "submit";
 
 export function shouldTransferComposerState(
@@ -507,11 +545,12 @@ export function installRendererBindingProbe(
   let modelControl: RendererModelClient | null = null;
   let usageNotificationDispose: (() => void) | null = null;
   const localAgentForSidebarThread = (input: {
+    hostId: string;
     threadId: string | null;
     draftId: string | null;
   }): RendererAgent | null => {
     for (const mounted of mountedByComposer.values()) {
-      if (!isLocalComposerHostContext(mounted.hostContext)) continue;
+      if (mounted.hostContext.hostId !== input.hostId) continue;
       const target = mounted.modelTarget;
       if (target?.[0] === "default" && input.draftId !== null && target[1] === input.draftId) {
         return controller.get(mounted.composer).agent;
@@ -528,7 +567,17 @@ export function installRendererBindingProbe(
     return null;
   };
   const sidebarAgentIcons = installRendererSidebarAgentIcons({
-    getClient: () => modelControl,
+    getClient: (hostId) =>
+      rendererClientForSidebarHost(
+        [
+          { hostId: "local", client: modelControl },
+          ...[...mountedByComposer.values()].map((mounted) => ({
+            hostId: mounted.hostContext.hostId,
+            client: mounted.modelControl,
+          })),
+        ],
+        hostId,
+      ),
     getLocalAgent: localAgentForSidebarThread,
   });
   const settingsLifecycle = installRendererSettingsLifecycle(window, {
@@ -1601,6 +1650,7 @@ export function installRendererBindingProbe(
     }
     disposeComposerAgentControl(mounted.control);
     mountedByComposer.delete(composer);
+    sidebarAgentIcons.refresh();
   };
 
   const mount = (
@@ -1720,6 +1770,7 @@ export function installRendererBindingProbe(
   const remoteLifecycle = createRemoteComposerLifecycle({
     context: composerHostContext,
     eligible: (composer) => composer.isConnected && composer.matches(CODEX_COMPOSER_SELECTOR),
+    ready: (context) => rendererDraftPrewarmPolicyForHost(window, context) !== null,
     binding(composer, context) {
       const targets = findActivePrewarmTargets(composer, context.hostId);
       const identity = targets[0];
@@ -1728,11 +1779,12 @@ export function installRendererBindingProbe(
       if (!client) return null;
       return {
         identity,
-        inspect: async () => (await hostDiscovery.discover(context, client))?.inspection ?? null,
+        inspect: async (refresh = false) =>
+          (await hostDiscovery.discover(context, client, identity, refresh))?.inspection ?? null,
       };
     },
     mount(composer, remoteMount: RemoteComposerMount) {
-      const capability = hostDiscovery.capability(remoteMount.context.hostId);
+      const capability = hostDiscovery.capability(remoteMount.context.hostId, remoteMount.identity);
       if (!capability || capability.inspection !== remoteMount.inspection) return;
       const targets = findActivePrewarmTargets(composer, remoteMount.context.hostId);
       if (targets.length !== 1 || targets[0] !== remoteMount.identity) return;
@@ -1756,7 +1808,8 @@ export function installRendererBindingProbe(
       );
     },
     unmount,
-    invalidate: ({ hostId }) => hostDiscovery.invalidate(hostId),
+    invalidate: ({ hostId }, identity) => hostDiscovery.invalidate(hostId, identity),
+    refreshIntervalMs: REMOTE_COMPOSER_REVALIDATION_INTERVAL_MS,
   });
 
   const scan = (): void => {
@@ -1796,7 +1849,7 @@ export function installRendererBindingProbe(
         (!remote && !isLocalComposerHostContext(hostContext))
       ) {
         if (remote) remoteLifecycle.invalidate(composer);
-        else unmount(composer);
+        if (mountedByComposer.get(composer) === mounted) unmount(composer);
         continue;
       }
       const state = controller.get(composer);
@@ -1821,6 +1874,10 @@ export function installRendererBindingProbe(
     scanScheduled = true;
     queueMicrotask(scan);
   };
+  const remoteRevalidationTimer = window.setInterval(
+    scheduleScan,
+    REMOTE_COMPOSER_REVALIDATION_INTERVAL_MS,
+  );
 
   const composerRootsWithin = (node: Node): Element[] => {
     if (node.nodeType !== Node.ELEMENT_NODE) return [];
@@ -2122,6 +2179,7 @@ export function installRendererBindingProbe(
       applyAdapterAgent = null;
       modelControl = null;
       remoteLifecycle.dispose();
+      window.clearInterval(remoteRevalidationTimer);
       mutationObserver.disconnect();
       sidebarAgentIcons.dispose();
       settingsLifecycle.dispose();

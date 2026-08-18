@@ -52,7 +52,7 @@ interface RemoteComposerInspection {
 
 interface RemoteComposerBinding {
   identity: object;
-  inspect(): Promise<RemoteComposerInspection | null>;
+  inspect(refresh?: boolean): Promise<RemoteComposerInspection | null>;
 }
 
 export interface RemoteComposerMount {
@@ -76,16 +76,22 @@ function sameComposerHostContext(first: ComposerHostContext, second: ComposerHos
 export function createRemoteComposerLifecycle(options: {
   context(composer: Element): ComposerHostContext | null;
   eligible(composer: Element): boolean;
+  ready?(context: ComposerHostContext): boolean;
   binding(composer: Element, context: ComposerHostContext): RemoteComposerBinding | null;
   mount(composer: Element, mounted: RemoteComposerMount): void;
   unmount(composer: Element): void;
-  invalidate?(context: ComposerHostContext): void;
+  invalidate?(context: ComposerHostContext, identity: object): void;
+  refreshIntervalMs?: number;
+  now?: () => number;
 }): RemoteComposerLifecycle {
   interface Entry {
     context: ComposerHostContext;
     generation: number;
     identity: object;
     mounted: boolean;
+    inspecting: boolean;
+    lastInspectedAt: number;
+    readyHarnessIds: string[];
   }
   const entries = new Map<Element, Entry>();
   const generations = new WeakMap<Element, number>();
@@ -95,8 +101,86 @@ export function createRemoteComposerLifecycle(options: {
     const entry = entries.get(composer);
     generations.set(composer, (generations.get(composer) ?? 0) + 1);
     entries.delete(composer);
-    if (entry) options.invalidate?.(entry.context);
+    if (entry) options.invalidate?.(entry.context, entry.identity);
     if (entry?.mounted) options.unmount(composer);
+  };
+
+  const now = options.now ?? Date.now;
+  const refreshIntervalMs = options.refreshIntervalMs ?? Number.POSITIVE_INFINITY;
+  const sameReadyHarnesses = (first: readonly string[], second: readonly string[]): boolean =>
+    first.length === second.length &&
+    first.every((harnessId, index) => harnessId === second[index]);
+
+  const inspect = (
+    composer: Element,
+    entry: Entry,
+    binding: RemoteComposerBinding,
+    refresh: boolean,
+  ): void => {
+    entry.inspecting = true;
+    entry.lastInspectedAt = now();
+    let request: Promise<RemoteComposerInspection | null>;
+    try {
+      request = binding.inspect(refresh);
+    } catch {
+      entry.inspecting = false;
+      invalidate(composer);
+      return;
+    }
+    void request
+      .then((inspection) => {
+        if (disposed || entries.get(composer) !== entry) return;
+        entry.inspecting = false;
+        if (!inspection) {
+          invalidate(composer);
+          return;
+        }
+        const currentContext = options.context(composer);
+        if (
+          !currentContext ||
+          !sameComposerHostContext(currentContext, entry.context) ||
+          options.ready?.(currentContext) === false ||
+          !options.eligible(composer)
+        ) {
+          invalidate(composer);
+          return;
+        }
+        const currentBinding = options.binding(composer, currentContext);
+        if (!currentBinding || currentBinding.identity !== entry.identity) {
+          invalidate(composer);
+          return;
+        }
+        const readyHarnessIds = Object.entries(inspection.harnesses)
+          .filter(([, harness]) => harness.status === "ready")
+          .map(([harnessId]) => harnessId)
+          .sort();
+        if (readyHarnessIds.length === 0) {
+          invalidate(composer);
+          return;
+        }
+        if (entry.mounted && sameReadyHarnesses(entry.readyHarnessIds, readyHarnessIds)) return;
+        if (entry.mounted) {
+          options.unmount(composer);
+          entry.mounted = false;
+          entry.generation = (generations.get(composer) ?? entry.generation) + 1;
+          generations.set(composer, entry.generation);
+        }
+        entry.readyHarnessIds = readyHarnessIds;
+        entry.mounted = true;
+        options.mount(composer, {
+          context: entry.context,
+          identity: entry.identity,
+          inspection,
+          readyHarnessIds,
+          generation: entry.generation,
+        });
+      })
+      .catch(() => {
+        if (entries.get(composer) === entry) {
+          entry.inspecting = false;
+          invalidate(composer);
+        }
+      });
   };
 
   return {
@@ -106,6 +190,10 @@ export function createRemoteComposerLifecycle(options: {
       if (!context || context.hostId === "local") {
         invalidate(composer);
         return false;
+      }
+      if (options.ready?.(context) === false) {
+        invalidate(composer);
+        return true;
       }
       if (!options.eligible(composer)) {
         invalidate(composer);
@@ -122,6 +210,9 @@ export function createRemoteComposerLifecycle(options: {
         current.identity === binding.identity &&
         sameComposerHostContext(current.context, context)
       ) {
+        if (!current.inspecting && now() - current.lastInspectedAt >= refreshIntervalMs) {
+          inspect(composer, current, binding, true);
+        }
         return true;
       }
       invalidate(composer);
@@ -132,45 +223,12 @@ export function createRemoteComposerLifecycle(options: {
         generation,
         identity: binding.identity,
         mounted: false,
+        inspecting: false,
+        lastInspectedAt: now(),
+        readyHarnessIds: [],
       };
       entries.set(composer, entry);
-      void binding
-        .inspect()
-        .then((inspection) => {
-          if (!inspection || disposed || entries.get(composer) !== entry) return;
-          const currentContext = options.context(composer);
-          if (
-            !currentContext ||
-            !sameComposerHostContext(currentContext, entry.context) ||
-            !options.eligible(composer)
-          ) {
-            invalidate(composer);
-            return;
-          }
-          const currentBinding = options.binding(composer, currentContext);
-          if (!currentBinding || currentBinding.identity !== entry.identity) {
-            invalidate(composer);
-            return;
-          }
-          const readyHarnessIds = Object.entries(inspection.harnesses)
-            .filter(([, harness]) => harness.status === "ready")
-            .map(([harnessId]) => harnessId);
-          if (readyHarnessIds.length === 0) {
-            entries.delete(composer);
-            return;
-          }
-          entry.mounted = true;
-          options.mount(composer, {
-            context: entry.context,
-            identity: entry.identity,
-            inspection,
-            readyHarnessIds,
-            generation: entry.generation,
-          });
-        })
-        .catch(() => {
-          if (entries.get(composer) === entry) entries.delete(composer);
-        });
+      inspect(composer, entry, binding, false);
       return true;
     },
     invalidate,
