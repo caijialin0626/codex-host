@@ -66,6 +66,7 @@ export interface RemoteComposerMount {
 export interface RemoteComposerLifecycle {
   reconcile(composer: Element): boolean;
   invalidate(composer: Element): void;
+  invalidateBinding(composer: Element, identity: object, generation: number): boolean;
   dispose(): void;
 }
 
@@ -107,9 +108,6 @@ export function createRemoteComposerLifecycle(options: {
 
   const now = options.now ?? Date.now;
   const refreshIntervalMs = options.refreshIntervalMs ?? Number.POSITIVE_INFINITY;
-  const sameReadyHarnesses = (first: readonly string[], second: readonly string[]): boolean =>
-    first.length === second.length &&
-    first.every((harnessId, index) => harnessId === second[index]);
 
   const inspect = (
     composer: Element,
@@ -158,7 +156,6 @@ export function createRemoteComposerLifecycle(options: {
           invalidate(composer);
           return;
         }
-        if (entry.mounted && sameReadyHarnesses(entry.readyHarnessIds, readyHarnessIds)) return;
         if (entry.mounted) {
           options.unmount(composer);
           entry.mounted = false;
@@ -232,6 +229,12 @@ export function createRemoteComposerLifecycle(options: {
       return true;
     },
     invalidate,
+    invalidateBinding(composer, identity, generation) {
+      const entry = entries.get(composer);
+      if (!entry || entry.identity !== identity || entry.generation !== generation) return false;
+      invalidate(composer);
+      return true;
+    },
     dispose() {
       if (disposed) return;
       disposed = true;

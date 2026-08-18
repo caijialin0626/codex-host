@@ -495,6 +495,85 @@ describe("Renderer fixed Model request client", () => {
     expect(sendRequest).not.toHaveBeenCalled();
   });
 
+  it.each([
+    [
+      "ownership",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.inspectThread({ threadId: hostThreadIdSchema.parse("thread-1") }),
+    ],
+    [
+      "model",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadModel({ threadId: hostThreadIdSchema.parse("thread-1"), model }),
+    ],
+    [
+      "thinking",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadThinking({
+          threadId: hostThreadIdSchema.parse("thread-1"),
+          thinkingOptionId: high,
+        }),
+    ],
+    [
+      "permission",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadPermissionMode({
+          threadId: hostThreadIdSchema.parse("thread-1"),
+          permissionModeId,
+        }),
+    ],
+  ])("classifies %s request rejection as a transport failure", async (_name, request) => {
+    const failure = new Error("remote disconnected");
+    const client = createRendererModelClient(
+      [{ hostId: "ssh:linux-dev", sendRequest: vi.fn(async () => Promise.reject(failure)) }],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+
+    await expect(request(client)).rejects.toMatchObject({
+      name: "RendererTransportRequestError",
+      cause: failure,
+    });
+  });
+
+  it.each([
+    [
+      "ownership",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.inspectThread({ threadId: hostThreadIdSchema.parse("thread-1") }),
+    ],
+    [
+      "model",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadModel({ threadId: hostThreadIdSchema.parse("thread-1"), model }),
+    ],
+    [
+      "thinking",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadThinking({
+          threadId: hostThreadIdSchema.parse("thread-1"),
+          thinkingOptionId: high,
+        }),
+    ],
+    [
+      "permission",
+      (client: NonNullable<ReturnType<typeof createRendererModelClient>>) =>
+        client.selectThreadPermissionMode({
+          threadId: hostThreadIdSchema.parse("thread-1"),
+          permissionModeId,
+        }),
+    ],
+  ])("preserves a structured %s application rejection", async (_name, request) => {
+    const failure = { code: -32042, message: "Configuration rejected", data: { retry: false } };
+    const client = createRendererModelClient(
+      [{ hostId: "ssh:linux-dev", sendRequest: vi.fn(async () => Promise.reject(failure)) }],
+      "ssh:linux-dev",
+    );
+    if (!client) throw new Error("Remote Model client was not created");
+
+    await expect(request(client)).rejects.toBe(failure);
+  });
+
   it("does not retry a failed host request through another manager", async () => {
     const localRequest = vi.fn(async () => ({
       protocolMajor: 1,
@@ -512,9 +591,9 @@ describe("Renderer fixed Model request client", () => {
     );
     if (!client) throw new Error("Remote Model client was not created");
 
-    await expect(client.inspectHost({ protocolMajor: 1, hostId: "ssh:linux-dev" })).rejects.toBe(
-      failure,
-    );
+    await expect(
+      client.inspectHost({ protocolMajor: 1, hostId: "ssh:linux-dev" }),
+    ).rejects.toMatchObject({ name: "RendererTransportRequestError", cause: failure });
     expect(remoteRequest).toHaveBeenCalledOnce();
     expect(localRequest).not.toHaveBeenCalled();
   });

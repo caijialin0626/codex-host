@@ -114,12 +114,12 @@ describe("Renderer draft prewarm policy", () => {
       state: "ready",
       reason: "owned-request-bridge",
     });
-    expect(evaluate).toHaveBeenCalledOnce();
+    expect(evaluate).toHaveBeenCalledTimes(2);
     const expression = evaluate.mock.calls[0]?.[0] ?? "";
     expect(expression).toContain("webContents.fromId(17)");
     expect(expression).toContain("typeof value.requestClient.enqueueRequest === 'function'");
     expect(expression).toContain("typeof props.permissionsHostId === 'string'");
-    expect(expression).toContain("matchingManagers.length === 1");
+    expect(expression).toContain("matching.length !== 1");
     expect(expression).not.toContain(
       "Function.prototype.toString.call(value.sendRequest).includes(\n          'send-cli-request-for-host',\n        )",
     );
@@ -140,7 +140,7 @@ describe("Renderer draft prewarm policy", () => {
       state: "ready",
       reason: "owned-request-bridge",
     });
-    expect(evaluate).toHaveBeenCalledTimes(2);
+    expect(evaluate).toHaveBeenCalledTimes(3);
   });
 
   it("installs the fixed policy on the uniquely owned Host request bridge", async () => {
@@ -167,6 +167,21 @@ describe("Renderer draft prewarm policy", () => {
         arguments: [{ value: "local" }, { objectId: "prewarm-manager" }],
       }),
     );
+  });
+
+  it("asks discovery to compare the exact installed and discovered bridge identities", async () => {
+    const evaluate = vi.fn(async (expression: string): Promise<unknown> => {
+      expect(expression).toContain("registry.matches(candidate.hostId, candidate.manager)");
+      return { state: "ready", reason: "owned-request-bridge" };
+    });
+    const inspector = {
+      async evaluate<T>(expression: string): Promise<T> {
+        return (await evaluate(expression)) as T;
+      },
+    };
+
+    await installRendererDraftPrewarmPolicy(inspector, 17);
+    expect(evaluate).toHaveBeenCalledTimes(2);
   });
 
   it("installs on an unambiguous remote bridge and preserves its exact host ID", async () => {
@@ -216,9 +231,12 @@ describe("Renderer draft prewarm policy", () => {
       .mockResolvedValue(undefined);
     const target: DraftPrewarmPolicyTarget = {};
     installDraftPrewarmPolicyBridge({ sendRequest }, "local", target);
-    const policy = target.__codexhostDraftPrewarmPolicyV1 as {
-      clear(): Promise<void>;
-    };
+    const policy = (
+      target.__codexhostDraftPrewarmPolicyV1 as {
+        forHost(hostId: string): { clear(): Promise<void> } | null;
+      }
+    ).forHost("local");
+    if (!policy) throw new Error("Local draft policy was not installed");
 
     const first = policy.clear();
     const concurrent = policy.clear();
@@ -241,7 +259,12 @@ describe("Renderer draft prewarm policy", () => {
     installDraftPrewarmPolicyBridge({ sendRequest }, "local", target, {
       discardAllPrewarmedThreads,
     });
-    const policy = target.__codexhostDraftPrewarmPolicyV1 as { clear(): Promise<void> };
+    const policy = (
+      target.__codexhostDraftPrewarmPolicyV1 as {
+        forHost(hostId: string): { clear(): Promise<void> } | null;
+      }
+    ).forHost("local");
+    if (!policy) throw new Error("Local draft policy was not installed");
 
     await policy.clear();
 
@@ -256,9 +279,12 @@ describe("Renderer draft prewarm policy", () => {
     const bridge = { sendRequest };
     const target: DraftPrewarmPolicyTarget = {};
     installDraftPrewarmPolicyBridge(bridge, "local", target);
-    const policy = target.__codexhostDraftPrewarmPolicyV1 as {
-      select(model: string | null): boolean;
-    };
+    const policy = (
+      target.__codexhostDraftPrewarmPolicyV1 as {
+        forHost(hostId: string): { select(model: string | null): boolean } | null;
+      }
+    ).forHost("local");
+    if (!policy) throw new Error("Local draft policy was not installed");
 
     policy.select("codexhost/pi-native");
     await bridge.sendRequest("start-conversation", {
@@ -286,9 +312,12 @@ describe("Renderer draft prewarm policy", () => {
     const bridge = { sendRequest, prewarmThreadStart };
     const target: DraftPrewarmPolicyTarget = {};
     installDraftPrewarmPolicyBridge(bridge, "local", target);
-    const policy = target.__codexhostDraftPrewarmPolicyV1 as {
-      select(model: string | null): boolean;
-    };
+    const policy = (
+      target.__codexhostDraftPrewarmPolicyV1 as {
+        forHost(hostId: string): { select(model: string | null): boolean } | null;
+      }
+    ).forHost("local");
+    if (!policy) throw new Error("Local draft policy was not installed");
 
     policy.select("codexhost/pi-native");
     await bridge.sendRequest("thread/start", { cwd: "/tmp/project", model: "gpt-5" });
@@ -322,10 +351,51 @@ describe("Renderer draft prewarm policy", () => {
 
     expect(sendRequest).toHaveBeenCalledWith("thread/start", opaque);
     expect(prewarmThreadStart).toHaveBeenCalledWith(opaque);
-    expect(target.__codexhostDraftPrewarmPolicyV1).toMatchObject({
-      state: "ready",
-      hostId: "ssh:linux-dev",
+    expect(
+      (
+        target.__codexhostDraftPrewarmPolicyV1 as {
+          forHost(hostId: string): { state: string; hostId: string } | null;
+        }
+      ).forHost("ssh:linux-dev"),
+    ).toMatchObject({ state: "ready", hostId: "ssh:linux-dev" });
+  });
+
+  it("keeps exact-host policies simultaneous and replaces only the matching bridge", async () => {
+    const localSend = vi.fn(async (_method: string, parameters: unknown) => parameters);
+    const remoteSend = vi.fn(async (_method: string, parameters: unknown) => parameters);
+    const replacementSend = vi.fn(async (_method: string, parameters: unknown) => parameters);
+    const localBridge = { sendRequest: localSend };
+    const remoteBridge = { sendRequest: remoteSend };
+    const replacementBridge = { sendRequest: replacementSend };
+    const target: DraftPrewarmPolicyTarget = {};
+
+    installDraftPrewarmPolicyBridge(localBridge, "local", target);
+    installDraftPrewarmPolicyBridge(remoteBridge, "ssh:linux", target);
+    const registry = target.__codexhostDraftPrewarmPolicyV1 as {
+      forHost(hostId: string): { select(model: string | null): boolean } | null;
+      matches(hostId: string, bridge: object): boolean;
+    };
+    registry.forHost("local")?.select("codexhost/pi-native");
+    registry.forHost("ssh:linux")?.select("codexhost/claude-code-native");
+
+    await localBridge.sendRequest("thread/start", { model: "gpt-5" });
+    await remoteBridge.sendRequest("thread/start", { model: "gpt-5" });
+    expect(localSend).toHaveBeenLastCalledWith("thread/start", { model: "codexhost/pi-native" });
+    expect(remoteSend).toHaveBeenLastCalledWith("thread/start", {
+      model: "codexhost/claude-code-native",
     });
+
+    expect(registry.matches("local", localBridge)).toBe(true);
+    expect(registry.matches("ssh:linux", remoteBridge)).toBe(true);
+    expect(registry.matches("ssh:linux", replacementBridge)).toBe(false);
+
+    installDraftPrewarmPolicyBridge(replacementBridge, "ssh:linux", target);
+    expect(remoteBridge.sendRequest).toBe(remoteSend);
+    expect(registry.matches("local", localBridge)).toBe(true);
+    expect(registry.matches("ssh:linux", replacementBridge)).toBe(true);
+    expect(registry.forHost("local")).not.toBeNull();
+    expect(registry.forHost("ssh:linux")).not.toBeNull();
+    expect(registry.forHost("missing")).toBeNull();
   });
 
   it("rejects an invalid Renderer identity before inspecting the Desktop", async () => {

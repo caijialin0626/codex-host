@@ -30,8 +30,51 @@ export function installDraftPrewarmPolicyBridge(
   target: DraftPrewarmPolicyTarget,
   prewarmedThreadManager?: RendererPrewarmedThreadManager,
 ): { state: "ready"; reason: "owned-request-bridge" } {
-  const existing = target.__codexhostDraftPrewarmPolicyV1 as { dispose?: () => void } | undefined;
-  existing?.dispose?.();
+  interface InstalledPolicy {
+    state: "ready";
+    hostId: string;
+    bridge: RendererHostRequestBridge;
+    select(model: string | null): boolean;
+    clear(): Promise<void>;
+    dispose(): void;
+  }
+  interface PolicyRegistry {
+    state: "ready";
+    forHost(hostId: string): InstalledPolicy | null;
+    matches(hostId: string, bridge: RendererHostRequestBridge): boolean;
+    install(policy: InstalledPolicy): void;
+  }
+  let registry = target.__codexhostDraftPrewarmPolicyV1 as PolicyRegistry | undefined;
+  if (
+    !registry ||
+    typeof registry.forHost !== "function" ||
+    typeof registry.matches !== "function" ||
+    typeof registry.install !== "function"
+  ) {
+    const policies = new Map<string, InstalledPolicy>();
+    registry = Object.freeze({
+      state: "ready" as const,
+      forHost(candidateHostId: string): InstalledPolicy | null {
+        return policies.get(candidateHostId) ?? null;
+      },
+      matches(candidateHostId: string, candidateBridge: RendererHostRequestBridge): boolean {
+        return policies.get(candidateHostId)?.bridge === candidateBridge;
+      },
+      install(policy: InstalledPolicy): void {
+        const existing = policies.get(policy.hostId);
+        if (existing?.bridge === policy.bridge) {
+          policy.dispose();
+          return;
+        }
+        existing?.dispose();
+        policies.set(policy.hostId, policy);
+      },
+    });
+    Object.defineProperty(target, "__codexhostDraftPrewarmPolicyV1", {
+      configurable: true,
+      value: registry,
+    });
+  }
 
   const originalSend = bridge.sendRequest;
   const originalPrewarm = bridge.prewarmThreadStart;
@@ -86,6 +129,7 @@ export function installDraftPrewarmPolicyBridge(
   const policy = Object.freeze({
     state: "ready" as const,
     hostId,
+    bridge,
     select(model: string | null): boolean {
       if (model !== null && (typeof model !== "string" || !model.startsWith("codexhost/"))) {
         throw new Error("Draft route Model must be a codexhost transport carrier");
@@ -119,10 +163,7 @@ export function installDraftPrewarmPolicyBridge(
       selectedModel = null;
     },
   });
-  Object.defineProperty(target, "__codexhostDraftPrewarmPolicyV1", {
-    configurable: true,
-    value: policy,
-  });
+  registry.install(policy);
   return { state: "ready", reason: "owned-request-bridge" };
 }
 
@@ -161,6 +202,9 @@ export async function installDraftPrewarmPolicyInRenderer(
     const candidateCount = managerProperties.result?.find(
       (property) => property.name === "candidateCount",
     )?.value?.value;
+    const complete = managerProperties.result?.find((property) => property.name === "complete")
+      ?.value?.value;
+    if (complete === true) return { state: "ready", reason: "owned-request-bridge" };
     const hostId = managerProperties.result?.find((property) => property.name === "hostId")?.value
       ?.value;
     const manager = managerProperties.result?.find(

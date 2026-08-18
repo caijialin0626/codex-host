@@ -56,6 +56,7 @@ import {
 } from "./versioned-renderer-adapter.js";
 import {
   createRendererModelClient,
+  isRendererTransportRequestError,
   type RendererHostModelClient,
   type RendererModelClient,
 } from "./renderer-model-client.js";
@@ -758,8 +759,10 @@ export function installRendererBindingProbe(
     );
   };
 
+  let invalidateRemoteBinding: (mounted: MountedComposer, error: unknown) => boolean = () => false;
+
   const clearDraftPrewarm = async (mounted: MountedComposer): Promise<void> => {
-    const policy = await waitForRendererDraftPrewarmPolicy(window);
+    const policy = await waitForRendererDraftPrewarmPolicy(window, mounted.hostContext);
     if (policy.hostId !== undefined && policy.hostId !== mounted.hostContext.hostId) {
       throw new Error("Draft prewarm policy does not match the Composer native host");
     }
@@ -847,8 +850,9 @@ export function installRendererBindingProbe(
         mounted.modelView = { status: "idle" };
         mounted.permissionModeView = { status: "idle" };
       }
-    } catch {
+    } catch (error) {
       if (!isCurrentOwnershipRequest(mounted, generation)) return;
+      if (invalidateRemoteBinding(mounted, error)) return;
       mounted.ownershipStatus = "error";
     } finally {
       if (isCurrentOwnershipRequest(mounted, generation)) {
@@ -1093,6 +1097,7 @@ export function installRendererBindingProbe(
       }
     } catch (error) {
       if (!isCurrentModelRequest(mounted, generation)) return;
+      if (invalidateRemoteBinding(mounted, error)) return;
       const selected = controller.modelForAgent(mounted.composer, agent);
       const selectedThinkingOptionId = controller.thinkingOptionForAgent(mounted.composer, agent);
       const selectedPermissionModeId = controller.permissionModeForAgent(mounted.composer, agent);
@@ -1243,6 +1248,7 @@ export function installRendererBindingProbe(
       };
     } catch (error) {
       if (!isCurrentModelRequest(mounted, generation)) return;
+      if (invalidateRemoteBinding(mounted, error)) return;
       if (previousModel) {
         applyExternalConfiguration(
           mounted,
@@ -1361,6 +1367,7 @@ export function installRendererBindingProbe(
       };
     } catch (error) {
       if (!isCurrentModelRequest(mounted, generation)) return;
+      if (invalidateRemoteBinding(mounted, error)) return;
       if (previousPermissionModeId) {
         applyExternalConfiguration(
           mounted,
@@ -1488,6 +1495,7 @@ export function installRendererBindingProbe(
       };
     } catch (error) {
       if (!isCurrentModelRequest(mounted, generation)) return;
+      if (invalidateRemoteBinding(mounted, error)) return;
       applyExternalConfiguration(mounted, agent, model, previousThinking, permissionModeId);
       mounted.modelView = {
         status: "error",
@@ -1824,6 +1832,20 @@ export function installRendererBindingProbe(
     invalidate: ({ hostId }, identity) => hostDiscovery.invalidate(hostId, identity),
     refreshIntervalMs: REMOTE_COMPOSER_REVALIDATION_INTERVAL_MS,
   });
+  invalidateRemoteBinding = (mounted, error) => {
+    if (
+      !isRendererTransportRequestError(error) ||
+      isLocalComposerHostContext(mounted.hostContext) ||
+      !mounted.bindingIdentity
+    ) {
+      return false;
+    }
+    return remoteLifecycle.invalidateBinding(
+      mounted.composer,
+      mounted.bindingIdentity,
+      mounted.bindingGeneration,
+    );
+  };
 
   const scan = (): void => {
     scanScheduled = false;

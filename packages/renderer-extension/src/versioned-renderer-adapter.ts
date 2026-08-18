@@ -107,8 +107,13 @@ export interface RendererDraftPrewarmPolicy {
   clear(): Promise<void>;
 }
 
+export interface RendererDraftPrewarmPolicyRegistry {
+  state: "ready";
+  forHost(hostId: string): RendererDraftPrewarmPolicy | null;
+}
+
 export interface RendererDraftPrewarmPolicyTarget {
-  __codexhostDraftPrewarmPolicyV1?: RendererDraftPrewarmPolicy;
+  __codexhostDraftPrewarmPolicyV1?: RendererDraftPrewarmPolicy | RendererDraftPrewarmPolicyRegistry;
   setTimeout(handler: TimerHandler, timeout?: number): number;
 }
 
@@ -118,7 +123,8 @@ const DRAFT_PREWARM_POLICY_POLL_INTERVAL_MS = 25;
 declare global {
   interface Window {
     __codexhostMainProcessTitlePolicyV1?: { state: "ready" };
-    __codexhostDraftPrewarmPolicyV1?: RendererDraftPrewarmPolicy;
+    __codexhostDraftPrewarmPolicyV1?:
+      RendererDraftPrewarmPolicy | RendererDraftPrewarmPolicyRegistry;
   }
 }
 
@@ -504,6 +510,12 @@ export function isDraftPrewarmPolicyReady(value: unknown): value is RendererDraf
   );
 }
 
+function isDraftPrewarmPolicyRegistryReady(
+  value: unknown,
+): value is RendererDraftPrewarmPolicyRegistry {
+  return isRecord(value) && value.state === "ready" && typeof value.forHost === "function";
+}
+
 export function draftPrewarmPolicyMatchesHost(
   policy: RendererDraftPrewarmPolicy,
   context: { hostId: string },
@@ -517,19 +529,26 @@ export function rendererDraftPrewarmPolicyForHost(
   target: Pick<RendererDraftPrewarmPolicyTarget, "__codexhostDraftPrewarmPolicyV1">,
   context: { hostId: string },
 ): RendererDraftPrewarmPolicy | null {
-  const policy = target.__codexhostDraftPrewarmPolicyV1;
-  return isDraftPrewarmPolicyReady(policy) && draftPrewarmPolicyMatchesHost(policy, context)
-    ? policy
+  const value = target.__codexhostDraftPrewarmPolicyV1;
+  if (isDraftPrewarmPolicyRegistryReady(value)) {
+    const policy = value.forHost(context.hostId);
+    return isDraftPrewarmPolicyReady(policy) && draftPrewarmPolicyMatchesHost(policy, context)
+      ? policy
+      : null;
+  }
+  return isDraftPrewarmPolicyReady(value) && draftPrewarmPolicyMatchesHost(value, context)
+    ? value
     : null;
 }
 
 export async function waitForRendererDraftPrewarmPolicy(
   target: RendererDraftPrewarmPolicyTarget,
+  context: { hostId: string } = { hostId: "local" },
 ): Promise<RendererDraftPrewarmPolicy> {
   const deadline = Date.now() + DRAFT_PREWARM_POLICY_WAIT_TIMEOUT_MS;
   while (true) {
-    const policy = target.__codexhostDraftPrewarmPolicyV1;
-    if (isDraftPrewarmPolicyReady(policy)) return policy;
+    const policy = rendererDraftPrewarmPolicyForHost(target, context);
+    if (policy) return policy;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error("Renderer draft prewarm policy is unavailable");
     await new Promise<void>((resolve) => {
@@ -641,7 +660,9 @@ export function installCurrentRendererAdapter(): {
   let policyTimer: number | null = null;
   const captureRoutingPolicy = (): boolean => {
     const discovered = window.__codexhostDraftPrewarmPolicyV1;
-    if (!isDraftPrewarmPolicyReady(discovered)) return false;
+    if (!isDraftPrewarmPolicyReady(discovered) && !isDraftPrewarmPolicyRegistryReady(discovered)) {
+      return false;
+    }
     if (policyTimer !== null) {
       window.clearInterval(policyTimer);
       policyTimer = null;
@@ -690,8 +711,8 @@ export function installCurrentRendererAdapter(): {
       if (disposed) return;
       disposed = true;
       if (policyTimer !== null) window.clearInterval(policyTimer);
-      const currentRoutingPolicy = window.__codexhostDraftPrewarmPolicyV1;
-      if (isDraftPrewarmPolicyReady(currentRoutingPolicy)) currentRoutingPolicy.select(null);
+      const currentRoutingPolicy = rendererDraftPrewarmPolicyForHost(window, { hostId: "local" });
+      currentRoutingPolicy?.select(null);
       forkControl.dispose();
       usageSubscription.dispose();
     },

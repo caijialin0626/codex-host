@@ -959,8 +959,22 @@ describe("Renderer host discovery cache", () => {
     await refreshed.promise;
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(unmount).not.toHaveBeenCalled();
-    expect(mount).toHaveBeenCalledTimes(2);
+    expect(unmount).toHaveBeenCalledTimes(2);
+    expect(mount).toHaveBeenCalledTimes(4);
+    expect(mount).toHaveBeenLastCalledWith(
+      secondComposer,
+      expect.objectContaining({
+        inspection: expect.objectContaining({
+          harnesses: expect.objectContaining({
+            pi: expect.objectContaining({
+              catalog: expect.objectContaining({
+                models: [expect.objectContaining({ label: "Refreshed" })],
+              }),
+            }),
+          }),
+        }),
+      }),
+    );
     lifecycle.dispose();
   });
 

@@ -311,6 +311,42 @@ describe("remote Composer mounting lifecycle", () => {
     lifecycle.dispose();
   });
 
+  it("ignores a stale operation failure after a newer binding mounts", async () => {
+    const composer = {} as Element;
+    const firstIdentity = {};
+    const secondIdentity = {};
+    let identity = firstIdentity;
+    const mount = vi.fn();
+    const unmount = vi.fn();
+    const lifecycle = createRemoteComposerLifecycle({
+      context: () => ({ hostId: "ssh:linux" }),
+      eligible: () => true,
+      binding: () => ({
+        identity,
+        inspect: async () => ({ harnesses: { pi: { status: "ready" } } }),
+      }),
+      mount,
+      unmount,
+    });
+
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    const firstGeneration = mount.mock.calls[0]?.[1].generation as number;
+
+    identity = secondIdentity;
+    lifecycle.reconcile(composer);
+    await Promise.resolve();
+    await Promise.resolve();
+    const secondGeneration = mount.mock.calls[1]?.[1].generation as number;
+
+    expect(lifecycle.invalidateBinding(composer, firstIdentity, firstGeneration)).toBe(false);
+    expect(unmount).toHaveBeenCalledTimes(1);
+    expect(lifecycle.invalidateBinding(composer, secondIdentity, secondGeneration)).toBe(true);
+    expect(unmount).toHaveBeenCalledTimes(2);
+    lifecycle.dispose();
+  });
+
   it("removes mounted controls when a stable bridge becomes unavailable", async () => {
     const composer = {} as Element;
     const identity = {};

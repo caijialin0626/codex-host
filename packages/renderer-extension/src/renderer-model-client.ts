@@ -57,6 +57,30 @@ export const UPDATE_CHECK_METHOD = "codexhost/update/check";
 export const UPDATE_START_METHOD = "codexhost/update/start";
 export const UPDATE_STATUS_METHOD = "codexhost/update/status";
 
+export class RendererTransportRequestError extends Error {
+  override readonly name = "RendererTransportRequestError";
+  constructor(override readonly cause: unknown) {
+    super(cause instanceof Error ? cause.message : String(cause));
+  }
+}
+
+export function isRendererTransportRequestError(
+  error: unknown,
+): error is RendererTransportRequestError {
+  return error instanceof RendererTransportRequestError;
+}
+
+/** Native request managers reject runtime JSON-RPC errors as { code, message, data? }.
+ * Every other rejection means the bridge could not deliver or receive the request. */
+function isStructuredApplicationError(error: unknown): boolean {
+  return (
+    isRecord(error) &&
+    typeof error.code === "number" &&
+    Number.isInteger(error.code) &&
+    typeof error.message === "string"
+  );
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -154,45 +178,53 @@ export function createRendererModelClient(
   );
   const manager = managers[0];
   if (managers.length !== 1 || !manager) return null;
+  const sendRequest = async (method: string, params: unknown): Promise<unknown> => {
+    try {
+      return await manager.sendRequest(method, params);
+    } catch (error) {
+      if (isStructuredApplicationError(error)) throw error;
+      throw new RendererTransportRequestError(error);
+    }
+  };
 
   const inspectHarness = async (input: HarnessInspectParams): Promise<HarnessInspection> => {
     const params = harnessInspectParamsSchema.parse(input);
-    const result = await manager.sendRequest(HARNESS_INSPECT_METHOD, params);
+    const result = await sendRequest(HARNESS_INSPECT_METHOD, params);
     return harnessInspectionSchema.parse(result);
   };
   const inspectThreadUsage = async (
     input: ThreadUsageInspectionParams,
   ): Promise<ThreadUsageInspection> => {
     const params = threadUsageInspectionParamsSchema.parse(input);
-    const result = await manager.sendRequest(THREAD_USAGE_INSPECT_METHOD, params);
+    const result = await sendRequest(THREAD_USAGE_INSPECT_METHOD, params);
     return threadUsageInspectionSchema.parse(result);
   };
   const selectThreadModel = async (
     input: ThreadModelSelectParams,
   ): Promise<HarnessModelSelectionState> => {
     const params = threadModelSelectParamsSchema.parse(input);
-    const result = await manager.sendRequest(THREAD_MODEL_SELECT_METHOD, params);
+    const result = await sendRequest(THREAD_MODEL_SELECT_METHOD, params);
     return harnessModelSelectionStateSchema.parse(result);
   };
   const selectThreadThinking = async (
     input: ThreadThinkingSelectParams,
   ): Promise<HarnessModelSelectionState> => {
     const params = threadThinkingSelectParamsSchema.parse(input);
-    const result = await manager.sendRequest(THREAD_THINKING_SELECT_METHOD, params);
+    const result = await sendRequest(THREAD_THINKING_SELECT_METHOD, params);
     return harnessModelSelectionStateSchema.parse(result);
   };
   const selectThreadPermissionMode = async (
     input: ThreadPermissionModeSelectParams,
   ): Promise<HarnessConfigurationState> => {
     const params = threadPermissionModeSelectParamsSchema.parse(input);
-    const result = await manager.sendRequest(THREAD_PERMISSION_MODE_SELECT_METHOD, params);
+    const result = await sendRequest(THREAD_PERMISSION_MODE_SELECT_METHOD, params);
     return harnessConfigurationStateSchema.parse(result);
   };
 
   return Object.freeze({
     async forkThread(input: ExternalThreadForkParams): Promise<ExternalThreadForkResult> {
       const params = externalThreadForkParamsSchema.parse(input);
-      const result = await manager.sendRequest(THREAD_FORK_METHOD, params);
+      const result = await sendRequest(THREAD_FORK_METHOD, params);
       return externalThreadForkResultSchema.parse(result);
     },
     inspectHarness,
@@ -201,7 +233,7 @@ export function createRendererModelClient(
       if (params.hostId !== expectedHostId) {
         throw new Error("Host inspection request does not match the bound native host");
       }
-      const value = await manager.sendRequest(REMOTE_HOST_INSPECT_METHOD, params);
+      const value = await sendRequest(REMOTE_HOST_INSPECT_METHOD, params);
       const result = remoteHostInspectionSchema.parse(value);
       if (result.hostId !== params.hostId) {
         throw new Error("Host inspection response does not match the requested native host");
@@ -210,14 +242,14 @@ export function createRendererModelClient(
     },
     async inspectThread(input: ThreadInspectionParams): Promise<ThreadInspection> {
       const params = threadInspectionParamsSchema.parse(input);
-      const result = await manager.sendRequest(THREAD_INSPECT_METHOD, params);
+      const result = await sendRequest(THREAD_INSPECT_METHOD, params);
       return threadInspectionSchema.parse(result);
     },
     async listThreadOwnership(
       input: ThreadOwnershipListParams,
     ): Promise<ThreadOwnershipListResult> {
       const params = threadOwnershipListParamsSchema.parse(input);
-      const value = await manager.sendRequest(THREAD_OWNERSHIP_LIST_METHOD, params);
+      const value = await sendRequest(THREAD_OWNERSHIP_LIST_METHOD, params);
       const result = threadOwnershipListResultSchema.parse(value);
       if (
         result.threads.length !== params.threadIds.length ||
@@ -257,24 +289,15 @@ export function createRendererModelClient(
     selectThreadThinking,
     selectThreadPermissionMode,
     async checkUpdate(): Promise<UpdateCheckResult> {
-      const result = await manager.sendRequest(
-        UPDATE_CHECK_METHOD,
-        updateEmptyParamsSchema.parse({}),
-      );
+      const result = await sendRequest(UPDATE_CHECK_METHOD, updateEmptyParamsSchema.parse({}));
       return updateCheckResultSchema.parse(result);
     },
     async startUpdate(): Promise<UpdateStartResult> {
-      const result = await manager.sendRequest(
-        UPDATE_START_METHOD,
-        updateEmptyParamsSchema.parse({}),
-      );
+      const result = await sendRequest(UPDATE_START_METHOD, updateEmptyParamsSchema.parse({}));
       return updateStartResultSchema.parse(result);
     },
     async readUpdateStatus(): Promise<UpdateStatusResult> {
-      const result = await manager.sendRequest(
-        UPDATE_STATUS_METHOD,
-        updateEmptyParamsSchema.parse({}),
-      );
+      const result = await sendRequest(UPDATE_STATUS_METHOD, updateEmptyParamsSchema.parse({}));
       return updateStatusResultSchema.parse(result);
     },
   });
