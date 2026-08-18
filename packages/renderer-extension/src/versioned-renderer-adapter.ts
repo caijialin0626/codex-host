@@ -81,7 +81,7 @@ export function transitionRendererAdapterStatus(
   return true;
 }
 
-interface PrewarmTarget {
+export interface PrewarmTarget {
   addNotificationCallback?: (
     method: string | readonly string[],
     callback: (notification: unknown) => void,
@@ -90,7 +90,7 @@ interface PrewarmTarget {
   prewarmThreadStart?: (params: unknown, options?: unknown) => Promise<unknown> | unknown;
   sendRequest?: (method: string, params: unknown, options?: unknown) => Promise<unknown> | unknown;
   requestClient?: PrewarmTarget;
-  hostId?: unknown;
+  hostId: string;
 }
 
 export interface ModelPowerSelection {
@@ -310,10 +310,11 @@ function isActiveRequestManager(value: unknown): value is PrewarmTarget {
   return source.includes("send-cli-request-for-host") && hasPrewarmMethod(value.requestClient);
 }
 
-function matchesCurrentPrewarmSignature(target: PrewarmTarget): boolean {
+export function matchesCurrentPrewarmSignature(target: PrewarmTarget): boolean {
   const bridge = target.requestClient ?? target;
   const stableApiShape =
-    bridge.hostId === "local" &&
+    typeof bridge.hostId === "string" &&
+    bridge.hostId.length > 0 &&
     typeof bridge.sendRequest === "function" &&
     typeof bridge.prewarmThreadStart === "function" &&
     typeof bridge.enqueueRequest === "function";
@@ -328,7 +329,7 @@ function matchesCurrentPrewarmSignature(target: PrewarmTarget): boolean {
   );
 }
 
-export function findActivePrewarmTargets(root: ParentNode): PrewarmTarget[] {
+export function findActivePrewarmTargets(root: ParentNode, hostId?: string): PrewarmTarget[] {
   const editor = root.querySelector<HTMLElement>(
     '[data-codex-composer], [contenteditable="true"][role="textbox"]',
   );
@@ -382,7 +383,12 @@ export function findActivePrewarmTargets(root: ParentNode): PrewarmTarget[] {
     if ((typeof parent !== "object" && typeof parent !== "function") || parent === null) break;
     fiber = parent as typeof fiber;
   }
-  return [...targets];
+  const result = [...targets];
+  if (hostId === undefined) return result;
+  return result.filter((target) => {
+    const bridge = target.requestClient ?? target;
+    return bridge.hostId === hostId;
+  });
 }
 
 function findComposerFiber(composer?: Element): {
@@ -572,7 +578,7 @@ export function installCurrentRendererAdapter(): {
   });
   const usageSubscription = createThreadUsageSubscriptionRelay();
   const currentModelClient = (): RendererModelClient => {
-    const client = createRendererModelClient(findActivePrewarmTargets(document));
+    const client = createRendererModelClient(findActivePrewarmTargets(document, "local"));
     if (!client) throw new Error("Renderer Model request manager is unavailable");
     usageSubscription.connect(client);
     return client;

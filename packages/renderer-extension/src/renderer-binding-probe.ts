@@ -69,6 +69,7 @@ import {
   startCompatibilityUpdate,
   type CompatibilityUpdateOutcome,
 } from "./compatibility-update.js";
+import { composerHostContext } from "./renderer-composer-host.js";
 
 const externalHarnessIds = {
   pi: harnessIdSchema.parse("pi"),
@@ -575,8 +576,8 @@ export function installRendererBindingProbe(
     return applyComposerModelWrite(
       mounted.modelTarget,
       () =>
-        applyAdapterAgent?.(agent, model, thinkingOptionId, permissionModeId, mounted.composer) ??
-        false,
+        applyAdapterAgent?.(agent, model, thinkingOptionId, permissionModeId, mounted.composer) ===
+        true,
     );
   };
 
@@ -1293,19 +1294,18 @@ export function installRendererBindingProbe(
     controller.invalidateModelRequests(mounted.composer);
     const switching = controller.switchAgent(mounted.composer, agent, {
       applyAgent(nextAgent) {
-        return (
-          applyAdapterAgent?.(
-            nextAgent,
-            controller.modelForAgent(mounted.composer, nextAgent),
-            nextAgent !== "codex"
-              ? controller.thinkingOptionForAgent(mounted.composer, nextAgent)
-              : undefined,
-            nextAgent !== "codex"
-              ? controller.permissionModeForAgent(mounted.composer, nextAgent)
-              : undefined,
-            mounted.composer,
-          ) ?? nextAgent === "codex"
+        const adapterApplied = applyAdapterAgent?.(
+          nextAgent,
+          controller.modelForAgent(mounted.composer, nextAgent),
+          nextAgent !== "codex"
+            ? controller.thinkingOptionForAgent(mounted.composer, nextAgent)
+            : undefined,
+          nextAgent !== "codex"
+            ? controller.permissionModeForAgent(mounted.composer, nextAgent)
+            : undefined,
+          mounted.composer,
         );
+        return nextAgent === "codex" || adapterApplied === true;
       },
       clearPrewarm: clearDraftPrewarm,
     });
@@ -1439,6 +1439,10 @@ export function installRendererBindingProbe(
     ) {
       return;
     }
+    const hostContext = composerHostContext(composer);
+    if (hostContext !== null && hostContext.hostId !== "local") {
+      return;
+    }
     const allButtons = [...composer.querySelectorAll<HTMLButtonElement>("button")];
     const sendButton = sendButtonWithin(composer) ?? allButtons.at(-1) ?? null;
     if (!sendButton) return;
@@ -1543,10 +1547,13 @@ export function installRendererBindingProbe(
       }
     }
     for (const [composer, mounted] of mountedByComposer) {
+      const hostContext = composerHostContext(composer);
+      const hostBecameNonLocal = hostContext !== null && hostContext.hostId !== "local";
       if (
         !composer.isConnected ||
         !composer.matches(CODEX_COMPOSER_SELECTOR) ||
-        !mounted.control.root.isConnected
+        !mounted.control.root.isConnected ||
+        hostBecameNonLocal
       ) {
         mounted.usageRequestGeneration += 1;
         usageRefreshAttempts.delete(composer);
@@ -1644,7 +1651,7 @@ export function installRendererBindingProbe(
             ? controller.permissionModeForAgent(composer, state.agent)
             : undefined,
           composer,
-        ) ?? state.agent === "codex",
+        ) === true,
     );
   };
   const blockEvent = (event: Event): void => {

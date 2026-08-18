@@ -40,6 +40,11 @@ import {
 import type { RendererAdapterStatus } from "./versioned-renderer-adapter.js";
 
 export { CONTROL_ATTRIBUTE };
+
+export interface ComposerHostContext {
+  hostId: string;
+  cwd?: string;
+}
 export type ExternalModelControlView = RendererModelControlView;
 export type ExternalPermissionModeControlView = RendererPermissionModeControlView;
 export type PiModelControlView = ExternalModelControlView;

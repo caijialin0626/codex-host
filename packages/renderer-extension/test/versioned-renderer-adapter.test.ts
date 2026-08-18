@@ -32,6 +32,40 @@ function composerWithFiber(fiber: object): Element {
   return composer;
 }
 
+function requestBridge(hostId: string): object {
+  return {
+    hostId,
+    sendRequest: function sendRequest() {
+      return undefined;
+    },
+    prewarmThreadStart: function prewarmThreadStart() {
+      return undefined;
+    },
+    enqueueRequest: function enqueueRequest() {
+      return undefined;
+    },
+  };
+}
+
+function rootWithBridges(...bridges: object[]): ParentNode {
+  const editor = {
+    parentElement: null,
+    querySelectorAll: () => [],
+  } as unknown as Element;
+  const root = { querySelector: () => editor } as unknown as ParentNode;
+  const hooks = bridges
+    .reverse()
+    .reduce<{ memoizedState: unknown; next: unknown } | null>(
+      (next, bridge) => ({ memoizedState: { requestClient: bridge }, next }),
+      null,
+    );
+  Object.defineProperty(editor, "__reactFiber$test", {
+    configurable: true,
+    value: { memoizedState: hooks, return: null },
+  });
+  return root;
+}
+
 describe("current Codex Renderer Agent adapter", () => {
   it("publishes only semantic Adapter status transitions", () => {
     const status = {
@@ -78,17 +112,12 @@ describe("current Codex Renderer Agent adapter", () => {
   });
 
   it("finds a current request bridge after codexhost wraps its methods", () => {
+    const requestClient = requestBridge("local");
     const editor = {
       parentElement: null,
       querySelectorAll: () => [],
     } as unknown as Element;
     const root = { querySelector: () => editor } as unknown as ParentNode;
-    const requestClient = {
-      hostId: "local",
-      sendRequest: (_method: string, _params: unknown) => undefined,
-      prewarmThreadStart: () => undefined,
-      enqueueRequest: () => undefined,
-    };
     const manager = {
       requestClient,
       sendRequest: async () => requestClient.sendRequest("method", {}),
@@ -99,6 +128,31 @@ describe("current Codex Renderer Agent adapter", () => {
     });
 
     expect(findActivePrewarmTargets(root)).toEqual([requestClient]);
+  });
+
+  it("discovers bridges for all hosts without selecting a global manager", () => {
+    const local = requestBridge("local");
+    const remote = requestBridge("ssh:linux-dev");
+    expect(findActivePrewarmTargets(rootWithBridges(local, remote))).toEqual([local, remote]);
+  });
+
+  it("filters request bridges by exact host ID", () => {
+    const local = requestBridge("local");
+    const remote = requestBridge("ssh:linux-dev");
+    expect(findActivePrewarmTargets(rootWithBridges(local, remote), "ssh:linux-dev")).toEqual([
+      remote,
+    ]);
+    expect(findActivePrewarmTargets(rootWithBridges(local, remote), "local")).toEqual([local]);
+    expect(findActivePrewarmTargets(rootWithBridges(local, remote), "missing")).toEqual([]);
+  });
+
+  it("keeps duplicate bridges for the same host detectable", () => {
+    const first = requestBridge("local");
+    const second = requestBridge("local");
+    expect(findActivePrewarmTargets(rootWithBridges(first, second), "local")).toEqual([
+      first,
+      second,
+    ]);
   });
 
   it("finds the current seven-slot new Thread draft identity", () => {
